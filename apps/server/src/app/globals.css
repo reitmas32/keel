@@ -2554,6 +2554,7 @@ button.template-var:hover {
 .grant-read {
   color: hsl(var(--muted-foreground));
 }
+.grant-write,
 .grant-readwrite {
   border-color: hsl(var(--approval) / 0.45);
   color: hsl(var(--approval-text));

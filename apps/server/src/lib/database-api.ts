@@ -44,8 +44,17 @@ const adminSchema = z.discriminatedUnion("source", [
 const roleSchema = z.object({
   roleName: z.string().min(1),
   grants: z
-    .array(z.object({ database: z.string().optional(), schema: z.string(), level: z.string() }))
+    .array(
+      z.object({
+        database: z.string().optional(),
+        schema: z.string(),
+        level: z.string(),
+        tables: z.array(z.string()).optional(),
+        existing: z.boolean().optional(),
+      }),
+    )
     .min(1, "elige al menos un acceso"),
+  adopt: z.boolean().optional(),
   scopeId: z.string().optional(),
   repo: z.string().optional(),
   scope: z.string().optional(),
@@ -266,6 +275,7 @@ export const databaseHandlers = {
               ? { database: g.database?.trim() || g.schema, schema: g.database?.trim() ? g.schema : "", level: g.level }
               : { ...g, database: g.database?.trim() || database.databaseName },
           ),
+          adopt: body.adopt,
           scopeId: await scopeIdOf(ctx.store, body),
           envVariable: body.envVariable ?? null,
         },

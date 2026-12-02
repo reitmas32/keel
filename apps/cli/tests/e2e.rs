@@ -2034,6 +2034,76 @@ async fn fake_database_keel() -> MockServer {
 }
 
 #[tokio::test]
+async fn db_apply_creates_the_roles_of_a_catalog() {
+    let keel = fake_database_keel().await;
+    let w = world(&keel.uri());
+    let catalog = w.outside.join("roles.json");
+    std::fs::write(
+        &catalog,
+        json!({"roles": [
+            {"role": "hooks", "service": "hooks", "schemas": ["public"]},
+            {"role": "ai_api", "service": "ai-api", "owns": ["ai"]},
+            {"role": "payments_api", "service": "payments", "env": "DATABASE_URL",
+             "schemas": ["payments"], "reads": {"public": ["organizations"]}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let file = catalog.to_str().unwrap();
+    let base = [
+        "db",
+        "apply",
+        "db1",
+        file,
+        "-s",
+        "dev",
+        "--owner",
+        "acme",
+        "--map",
+        "payments=acme/payments-api",
+    ];
+
+    // The plan alone changes nothing; hooks is already managed and is skipped.
+    let dry = w.keel(&w.outside, &[&base[..], &["--dry-run", "--json"]].concat());
+    assert!(dry.status.success(), "{}", stdout_of(&dry));
+    let plan = json_of(&dry);
+    assert_eq!(plan["skipped"], json!(["hooks"]));
+    assert_eq!(plan["plan"][1]["repo"], "acme/payments-api");
+    assert!(
+        requests_to(&keel, "POST", "/databases/db1/roles")
+            .await
+            .is_empty()
+    );
+
+    // Without a terminal it needs -y.
+    let unconfirmed = w.keel(&w.outside, &base);
+    assert_eq!(
+        unconfirmed.status.code(),
+        Some(32),
+        "{}",
+        stdout_of(&unconfirmed)
+    );
+
+    let applied = w.keel(&w.outside, &[&base[..], &["-y"]].concat());
+    assert!(applied.status.success(), "{}", stdout_of(&applied));
+    let sent: Vec<Value> = requests_to(&keel, "POST", "/databases/db1/roles")
+        .await
+        .iter()
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            json!({"roleName": "ai_api", "adopt": true, "repo": "acme/ai-api", "scope": "dev", "envVariable": "POSTGRES_DSN",
+                   "grants": [{"schema": "ai", "level": "owner", "existing": true}]}),
+            json!({"roleName": "payments_api", "adopt": true, "repo": "acme/payments-api", "scope": "dev", "envVariable": "DATABASE_URL",
+                   "grants": [{"schema": "payments", "level": "write"},
+                              {"schema": "public", "level": "read", "tables": ["organizations"]}]}),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn db_manages_database_credentials_through_keel() {
     let keel = fake_database_keel().await;
     let w = world(&keel.uri());
@@ -2150,7 +2220,7 @@ async fn db_manages_database_credentials_through_keel() {
     );
     let bad = w.keel(
         &w.outside,
-        &["db", "create", "db1", "x", "-a", "public:write"],
+        &["db", "create", "db1", "x", "-a", "public:admin"],
     );
     assert_eq!(bad.status.code(), Some(2), "{}", stdout_of(&bad));
 

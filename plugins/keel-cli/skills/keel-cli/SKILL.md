@@ -2,7 +2,7 @@
 name: keel-cli
 description: Operate releases, database credentials and Dokploy with the keel CLI safely — create, promote, approve and deploy versions through the keel server after CI passes, roll back, freeze scopes, read versions, changes, deploys, status and redacted logs; create, rotate and revoke Postgres and MongoDB users with `keel db`; and change anything else on Dokploy (env, Compose, mounts, new databases, backups, start/stop) only through expiring plans a person approves. Use when the user wants to deploy, ship, promote, approve or roll back a version, freeze deploys, or see what a deploy would change; asks what runs where, whether a service is up, for logs, or why a deploy failed; needs a database user, DSN or password rotation for a service; wants to change an env variable, edit a Compose, add a mount, create a database or backup, start, stop or redeploy on Dokploy; prepare a repo for keel; or when a keel command fails (keel_managed, locked, unauthorized, forbidden, drift, ci_failed) — even without naming keel.
 metadata:
-  version: "0.7.0"
+  version: "0.8.0"
   owner: fundathyon
 ---
 
@@ -214,15 +214,23 @@ keel db create <db> <user> -a public:read -a hooks:owner -s <scope> [--env POSTG
 keel db create <db> <user> -a events:readwrite -s <scope> --json   # MongoDB: base:nivel, env MONGO_URL
 keel db rotate <db> <user> -y --json         # new password, rewritten in the same scope's env
 keel db revoke <db> <user> -y --json         # drops it (Postgres: what it owns passes to the admin)
+keel db apply <db> roles.json -s <scope> --owner <gh-owner> --dry-run --json   # plan a roles catalog
+keel db apply <db> roles.json -s <scope> --owner <gh-owner> -y --json          # then create/adopt them
 ```
 
 - **Always pass `-s <scope>`.** The DSN goes to the scope's Dokploy env and
   never passes through you; tell the person to redeploy the scope. Without
   `-s` (or if writing the env fails) keel prints the password and DSN once:
   never run that yourself — give the person the command for their terminal.
-- `-a` is `[base.]schema:nivel` in Postgres (`read`, `readwrite`, or `owner`
-  of a new schema for migrations) and `base:nivel` in MongoDB (`owner` is
+- `-a` is `[base.]schema:nivel` in Postgres (`read`, `write` = SELECT/INSERT/
+  UPDATE without DELETE, `readwrite`, or `owner` of a new schema for migrations) and `base:nivel` in MongoDB (`owner` is
   `dbOwner`; the database may be new).
+- `--adopt` takes over a Postgres role that already exists (new password,
+  accesses added). `keel db apply` does it for every role of a `roles.json`
+  catalog (`schemas` → write, `owns` → owner of an existing schema and its
+  tables, `reads` → SELECT on the tables named); always show the person the
+  `--dry-run` plan first, then run it with `-y` once they agree, and tell them
+  to redeploy each service.
 - Admin credentials: `keel db admin <db> --from-dokploy` (no secret involved).
   Typed ones are the person's: they run `keel db admin <db> --user <u>` in
   their terminal. Never handle that password.

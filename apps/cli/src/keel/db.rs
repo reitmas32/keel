@@ -14,7 +14,7 @@ use reqwest::Method;
 use serde_json::{Map, Value, json};
 use std::io::BufRead;
 
-pub const LEVELS: [&str; 3] = ["read", "readwrite", "owner"];
+pub const LEVELS: [&str; 4] = ["read", "write", "readwrite", "owner"];
 
 /// One `--access`: `[base.]schema:nivel`. Without a base, keel uses the
 /// project's own database.
@@ -42,7 +42,7 @@ pub fn parse_access(raw: &str) -> std::result::Result<Access, String> {
     let level = level.trim().to_lowercase();
     if !LEVELS.contains(&level.as_str()) {
         return Err(format!(
-            "{raw}: el nivel es read, readwrite u owner (no {level})"
+            "{raw}: el nivel es read, write, readwrite u owner (no {level})"
         ));
     }
     let (database, schema) = match target.split_once('.') {
@@ -91,6 +91,7 @@ pub enum DbAction {
         db: String,
     },
     Create(CreateArgs),
+    Apply(ApplyArgs),
     Rotate {
         db: String,
         role: String,
@@ -110,6 +111,300 @@ pub struct CreateArgs {
     pub scope: Option<String>,
     pub repo: Option<String>,
     pub env: Option<String>,
+    pub adopt: bool,
+}
+
+pub struct ApplyArgs {
+    pub db: String,
+    pub file: std::path::PathBuf,
+    pub scope: String,
+    pub owner: String,
+    pub map: Vec<(String, String)>,
+    pub roles: Vec<String>,
+    pub dry_run: bool,
+    pub yes: bool,
+}
+
+/// `servicio=owner/repo`.
+pub fn parse_map(raw: &str) -> std::result::Result<(String, String), String> {
+    let (service, repo) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("{raw}: usa servicio=owner/repo"))?;
+    let (service, repo) = (service.trim(), repo.trim().to_lowercase());
+    if service.is_empty() || repo.split('/').filter(|p| !p.is_empty()).count() != 2 {
+        return Err(format!("{raw}: usa servicio=owner/repo"));
+    }
+    Ok((service.to_owned(), repo))
+}
+
+/// One role of a roles.json catalog, as keel will create it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedRole {
+    pub role: String,
+    pub service: String,
+    pub repo: String,
+    pub env: String,
+    pub grants: Vec<Value>,
+}
+
+/// The roles of a catalog (`{"roles": [{role, service, env, schemas, owns, reads}]}`) as keel
+/// grants: `schemas` is write (SELECT, INSERT, UPDATE), `owns` takes the schema over and
+/// `reads` is SELECT on the tables named. The database is the project's own.
+pub fn plan_catalog(
+    catalog: &Value,
+    owner: &str,
+    map: &[(String, String)],
+    only: &[String],
+) -> std::result::Result<Vec<PlannedRole>, String> {
+    let entries = catalog["roles"]
+        .as_array()
+        .ok_or("el catálogo no tiene una lista \"roles\"")?;
+    let strings =
+        |v: &Value, field: &str, role: &str| -> std::result::Result<Vec<String>, String> {
+            match v {
+                Value::Null => Ok(Vec::new()),
+                Value::Array(items) => items
+                    .iter()
+                    .map(|i| {
+                        i.as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| format!("{role}: {field} debe ser una lista de nombres"))
+                    })
+                    .collect(),
+                _ => Err(format!("{role}: {field} debe ser una lista de nombres")),
+            }
+        };
+    let mut out = Vec::new();
+    for entry in entries {
+        let role = str_of(entry, "role").trim().to_owned();
+        if role.is_empty() {
+            return Err("hay un rol sin \"role\"".into());
+        }
+        if !only.is_empty() && !only.contains(&role) {
+            continue;
+        }
+        let service = match str_of(entry, "service").trim() {
+            "" => role.clone(),
+            s => s.to_owned(),
+        };
+        let repo = map
+            .iter()
+            .find(|(s, _)| *s == service || *s == role)
+            .map(|(_, r)| r.clone())
+            .unwrap_or_else(|| format!("{}/{service}", owner.trim().to_lowercase()));
+        let env = match str_of(entry, "env").trim() {
+            "" => "POSTGRES_DSN".to_owned(),
+            e => e.to_owned(),
+        };
+        let mut seen = Vec::<String>::new();
+        let mut take = |schema: &str| -> std::result::Result<(), String> {
+            if seen.iter().any(|s| s == schema) {
+                return Err(format!("{role}: el schema {schema} aparece dos veces"));
+            }
+            seen.push(schema.to_owned());
+            Ok(())
+        };
+        let mut grants = Vec::new();
+        for schema in strings(&entry["owns"], "owns", &role)? {
+            take(&schema)?;
+            grants.push(json!({"schema": schema, "level": "owner", "existing": true}));
+        }
+        for schema in strings(&entry["schemas"], "schemas", &role)? {
+            take(&schema)?;
+            grants.push(json!({"schema": schema, "level": "write"}));
+        }
+        match &entry["reads"] {
+            Value::Null => {}
+            Value::Object(reads) => {
+                for (schema, tables) in reads {
+                    take(schema)?;
+                    let tables = strings(tables, &format!("reads.{schema}"), &role)?;
+                    if tables.is_empty() {
+                        return Err(format!("{role}: reads.{schema} no nombra tablas"));
+                    }
+                    grants.push(json!({"schema": schema, "level": "read", "tables": tables}));
+                }
+            }
+            _ => return Err(format!("{role}: reads debe ser {{schema: [tablas]}}")),
+        }
+        if grants.is_empty() {
+            return Err(format!("{role}: no tiene schemas, owns ni reads"));
+        }
+        out.push(PlannedRole {
+            role,
+            service,
+            repo,
+            env,
+            grants,
+        });
+    }
+    if let Some(missing) = only.iter().find(|r| !out.iter().any(|p| &p.role == *r)) {
+        return Err(format!("el catálogo no tiene el rol {missing}"));
+    }
+    Ok(out)
+}
+
+/// `ai(dueño), core(sin borrar), public[organizations, auth_user](lectura)`.
+fn planned_grants_label(grants: &[Value]) -> String {
+    grants
+        .iter()
+        .map(|g| {
+            let level = match str_of(g, "level") {
+                "owner" => "dueño",
+                "write" => "sin borrar",
+                "read" => "lectura",
+                other => other,
+            };
+            match g["tables"].as_array() {
+                Some(tables) => format!(
+                    "{}[{}]({level})",
+                    str_of(g, "schema"),
+                    tables
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                None => format!("{}({level})", str_of(g, "schema")),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+async fn apply(ctx: &Ctx, db: &Db, args: ApplyArgs) -> Result<()> {
+    let raw = std::fs::read_to_string(&args.file).map_err(|e| {
+        fail(
+            Kind::MissingInput,
+            format!("No se pudo leer {}: {e}", args.file.display()),
+        )
+    })?;
+    let catalog: Value = serde_json::from_str(&raw).map_err(|e| {
+        fail(
+            Kind::MissingInput,
+            format!("{} no es JSON válido: {e}", args.file.display()),
+        )
+    })?;
+    let planned = plan_catalog(&catalog, &args.owner, &args.map, &args.roles)
+        .map_err(|e| fail(Kind::MissingInput, format!("{}: {e}", args.file.display())))?;
+    let database = db.resolve(&args.db).await?;
+    if is_mongo(&database) {
+        return Err(fail(
+            Kind::Error,
+            "keel db apply es para Postgres: un catálogo de roles por schema.",
+        ));
+    }
+    let id = str_of(&database, "id").to_owned();
+    let current = db
+        .call(Method::GET, &format!("/{}", seg(&id)), None)
+        .await?;
+    let managed: Vec<String> = current["roles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| str_of(r, "roleName").to_owned())
+        .collect();
+    let (skipped, todo): (Vec<PlannedRole>, Vec<PlannedRole>) =
+        planned.into_iter().partition(|p| managed.contains(&p.role));
+
+    if !ctx.json {
+        let c = ctx.colors();
+        println!(
+            "{}  {} rol(es) en {}, DSN en el scope {}",
+            c.bold("Plan"),
+            todo.len(),
+            str_of(&database, "name"),
+            args.scope
+        );
+        for p in &todo {
+            println!(
+                "  {}  → {} · {} {}",
+                c.bold(&p.role),
+                p.repo,
+                args.scope,
+                p.env
+            );
+            println!("      {}", c.dim(&planned_grants_label(&p.grants)));
+        }
+        for p in &skipped {
+            println!(
+                "  {}",
+                c.dim(&format!(
+                    "{} ya lo gestiona keel: se salta (keel db rotate para una contraseña nueva)",
+                    p.role
+                ))
+            );
+        }
+    }
+    if args.dry_run || todo.is_empty() {
+        if ctx.json {
+            return print_json(&json!({
+                "ok": true,
+                "dryRun": args.dry_run,
+                "plan": todo.iter().map(|p| json!({"role": p.role, "repo": p.repo, "scope": args.scope, "env": p.env, "grants": p.grants})).collect::<Vec<_>>(),
+                "skipped": skipped.iter().map(|p| p.role.clone()).collect::<Vec<_>>(),
+            }));
+        }
+        if todo.is_empty() {
+            ui::info("Nada que crear.");
+        }
+        return Ok(());
+    }
+    confirm_or_yes(
+        ctx,
+        args.yes,
+        &format!(
+            "¿Crear o adoptar {} rol(es) y escribir sus DSN? Los que ya existen en Postgres reciben contraseña nueva.",
+            todo.len()
+        ),
+    )?;
+
+    let mut results = Vec::new();
+    let mut failed = 0;
+    for p in &todo {
+        let body = json!({
+            "roleName": p.role,
+            "grants": p.grants,
+            "adopt": true,
+            "repo": p.repo,
+            "scope": args.scope,
+            "envVariable": p.env,
+        });
+        match db
+            .call(Method::POST, &format!("/{}/roles", seg(&id)), Some(body))
+            .await
+        {
+            Ok(out) => {
+                if !ctx.json {
+                    secret_result(ctx, &out, &format!("{} listo.", p.role))?;
+                }
+                results.push(json!({"role": p.role, "ok": true, "result": out}));
+            }
+            Err(error) => {
+                failed += 1;
+                if !ctx.json {
+                    ui::warn(&format!("{}: {error}", p.role));
+                }
+                results.push(json!({"role": p.role, "ok": false, "error": error.to_string()}));
+            }
+        }
+    }
+    if ctx.json {
+        return print_json(
+            &json!({"ok": failed == 0, "results": results, "skipped": skipped.iter().map(|p| p.role.clone()).collect::<Vec<_>>()}),
+        );
+    }
+    if failed > 0 {
+        return Err(fail(
+            Kind::Error,
+            format!(
+                "{failed} de {} rol(es) fallaron; los demás quedaron listos.",
+                todo.len()
+            ),
+        ));
+    }
+    ui::info("Redespliega cada servicio para que use su DSN nuevo.");
+    Ok(())
 }
 
 /// A path segment: names may have `/` (`proyecto/entorno/pg`).
@@ -360,6 +655,7 @@ pub async fn db(ctx: &Ctx, action: DbAction) -> Result<()> {
             Ok(())
         }
         DbAction::Create(args) => create(ctx, &db, args).await,
+        DbAction::Apply(args) => apply(ctx, &db, args).await,
         DbAction::Rotate {
             db: name,
             role,
@@ -666,7 +962,8 @@ async fn pick_access(db: &Db, id: &str, mongo: bool) -> Result<Vec<Access>> {
                     Some("rol dbOwner, en una base nueva o existente".into()),
                 ),
             ];
-            let level = LEVELS[ui::select("Nivel", &level_options, 0)?].to_owned();
+            let level =
+                ["read", "readwrite", "owner"][ui::select("Nivel", &level_options, 0)?].to_owned();
             let database = if level == "owner" {
                 ui::ask("Base", "webhooks")?
             } else {
@@ -690,6 +987,10 @@ async fn pick_access(db: &Db, id: &str, mongo: bool) -> Result<Vec<Access>> {
         let (database, schemas) = &databases[ui::select("Base", &options, 0)?];
         let level_options: Vec<(String, Option<String>)> = vec![
             ("read".into(), Some("SELECT".into())),
+            (
+                "write".into(),
+                Some("SELECT, INSERT, UPDATE (sin DELETE)".into()),
+            ),
             (
                 "readwrite".into(),
                 Some("SELECT, INSERT, UPDATE, DELETE".into()),
@@ -743,6 +1044,9 @@ async fn create(ctx: &Ctx, db: &Db, args: CreateArgs) -> Result<()> {
         "roleName": role,
         "grants": access.iter().map(Access::to_json).collect::<Vec<_>>(),
     });
+    if args.adopt {
+        body["adopt"] = json!(true);
+    }
     if let Some(scope) = &args.scope {
         // The repo of this folder unless --repo names another.
         let repo = match args.repo {
@@ -820,8 +1124,9 @@ mod tests {
             }
         );
         assert!(parse_access("public").unwrap_err().contains("schema:nivel"));
+        assert_eq!(parse_access("public:write").unwrap().level, "write");
         assert!(
-            parse_access("public:write")
+            parse_access("public:admin")
                 .unwrap_err()
                 .contains("readwrite")
         );
@@ -834,6 +1139,57 @@ mod tests {
             parse_access("hooks:owner").unwrap().to_json(),
             json!({"schema": "hooks", "level": "owner"})
         );
+    }
+
+    #[test]
+    fn plans_a_roles_catalog() {
+        let catalog = json!({"roles": [
+            {"role": "ai_api", "service": "ai-api", "env": "POSTGRES_DSN", "owns": ["ai"]},
+            {"role": "connector_email", "service": "email-connector", "env": "POSTGRESQL_DSN", "schemas": ["connectors"]},
+            {"role": "payments_api", "service": "payments-api", "schemas": ["payments"],
+             "reads": {"public": ["organizations", "auth_user"]}}
+        ]});
+        let map = vec![(
+            "email-connector".to_owned(),
+            "konectus-io/connector-email".to_owned(),
+        )];
+        let plan = plan_catalog(&catalog, "Konectus-IO", &map, &[]).unwrap();
+        assert_eq!(plan.len(), 3);
+        assert_eq!(plan[0].repo, "konectus-io/ai-api");
+        assert_eq!(
+            plan[0].grants,
+            vec![json!({"schema": "ai", "level": "owner", "existing": true})]
+        );
+        assert_eq!(plan[1].repo, "konectus-io/connector-email");
+        assert_eq!(plan[1].env, "POSTGRESQL_DSN");
+        assert_eq!(plan[2].env, "POSTGRES_DSN");
+        assert_eq!(
+            plan[2].grants,
+            vec![
+                json!({"schema": "payments", "level": "write"}),
+                json!({"schema": "public", "level": "read", "tables": ["organizations", "auth_user"]}),
+            ]
+        );
+        assert_eq!(
+            planned_grants_label(&plan[2].grants),
+            "payments(sin borrar), public[organizations, auth_user](lectura)"
+        );
+
+        let only = plan_catalog(&catalog, "konectus-io", &[], &["ai_api".to_owned()]).unwrap();
+        assert_eq!(only.len(), 1);
+        assert!(
+            plan_catalog(&catalog, "konectus-io", &[], &["nope".to_owned()])
+                .unwrap_err()
+                .contains("nope")
+        );
+        let twice = json!({"roles": [{"role": "x", "schemas": ["a"], "owns": ["a"]}]});
+        assert!(
+            plan_catalog(&twice, "o", &[], &[])
+                .unwrap_err()
+                .contains("dos veces")
+        );
+        assert!(parse_map("svc=org/repo").is_ok());
+        assert!(parse_map("svc=repo").is_err());
     }
 
     #[test]
