@@ -1,6 +1,7 @@
 import { notFound } from "next/navigation";
 import { getContext } from "@/lib/context";
 import { browseDatabaseAs, connectAddress } from "@/lib/databases";
+import { ENGINE_LABELS } from "@/lib/dokploy";
 import { formatDate } from "@/lib/format";
 import { ACCESS_LABELS } from "@/lib/pg-admin";
 import { SECRETS_KEY_MISSING } from "@/lib/secrets";
@@ -20,7 +21,7 @@ import {
 export default async function DatabasePage({ params }: { params: Promise<{ id: string }> }) {
   const viewer = await requireMember();
   const admin = viewerIsAdmin(viewer);
-  const { store, dokploy, keyring, pg } = await getContext();
+  const { store, dokploy, keyring, pg, mongo: mongoConnector } = await getContext();
   const database = await store.getDatabase((await params).id);
   if (!database) notFound();
 
@@ -38,22 +39,26 @@ export default async function DatabasePage({ params }: { params: Promise<{ id: s
   let browseError: string | undefined;
   if (manageable) {
     try {
-      objects = (await browseDatabaseAs({ store, dokploy, keyring, pg }, viewer, database.id)).filter((o) => !o.error);
+      objects = (
+        await browseDatabaseAs({ store, dokploy, keyring, pg, mongo: mongoConnector }, viewer, database.id)
+      ).filter((o) => !o.error);
     } catch (error) {
       browseError = (error as Error).message;
     }
   }
-  // Whether Dokploy exposes the credentials it created the Postgres with ("usar las de Dokploy").
+  // Whether Dokploy exposes the credentials it created the database with ("usar las de Dokploy").
   let dokployHasCredentials = false;
   if (admin && keyring && !hasAdmin) {
     try {
-      const service = await dokploy.findPostgres(database.dokployId);
+      const service = await dokploy.findDatabase(database.engine, database.dokployId);
       dokployHasCredentials = Boolean(service?.databaseUser && service.databasePassword);
     } catch {
       // Dokploy down: the form still takes them by hand.
     }
   }
   const address = connectAddress(database);
+  const engine = ENGINE_LABELS[database.engine];
+  const mongo = database.engine === "mongo";
 
   return (
     <Page
@@ -67,7 +72,7 @@ export default async function DatabasePage({ params }: { params: Promise<{ id: s
         title={database.name}
         description={
           <>
-            Postgres de Dokploy ·{" "}
+            {ENGINE_LABELS[database.engine]} de Dokploy ·{" "}
             <a className="link external-link" href={database.dokployUrl} target="_blank" rel="noreferrer">
               abrir en Dokploy <IconExternal />
             </a>
@@ -91,7 +96,7 @@ export default async function DatabasePage({ params }: { params: Promise<{ id: s
               </code>{" "}
               <span className="muted small">— lo que usan los DSN que keel escribe</span>
             </dd>
-            <dt>Base</dt>
+            <dt>{database.engine === "mongo" ? "Base de autenticación" : "Base"}</dt>
             <dd>
               <code>{database.databaseName}</code>
             </dd>
@@ -129,7 +134,7 @@ export default async function DatabasePage({ params }: { params: Promise<{ id: s
               <form action={clearAdminAction}>
                 <input type="hidden" name="databaseId" value={database.id} />
                 <ConfirmButton
-                  message="keel olvida las credenciales de admin. Los roles que creó siguen en Postgres, pero no podrás rotarlos ni revocarlos desde keel hasta guardarlas de nuevo."
+                  message={`keel olvida las credenciales de admin. Lo que creó sigue en ${engine}, pero no podrás rotarlo ni revocarlo desde keel hasta guardarlas de nuevo.`}
                   confirmLabel="Olvidar"
                 >
                   <IconTrash />
@@ -166,7 +171,7 @@ export default async function DatabasePage({ params }: { params: Promise<{ id: s
 
         <Card
           title="Credenciales gestionadas"
-          description="Roles de Postgres que keel creó en esta base. Su contraseña está cifrada en keel; no se vuelve a mostrar."
+          description={`${mongo ? "Usuarios de MongoDB" : "Roles de Postgres"} que keel creó en esta base. Su contraseña está cifrada en keel; no se vuelve a mostrar.`}
         >
           {roles.length === 0 ? (
             <EmptyState icon={<IconDatabase />} title="Sin credenciales">
@@ -203,9 +208,7 @@ export default async function DatabasePage({ params }: { params: Promise<{ id: s
                           <ul className="plain-list small">
                             {role.grants.map((g) => (
                               <li key={`${g.database}.${g.schema}`}>
-                                <code>
-                                  {g.database}.{g.schema}
-                                </code>{" "}
+                                <code>{g.schema ? `${g.database}.${g.schema}` : g.database}</code>{" "}
                                 <span className="muted">{ACCESS_LABELS[g.level]}</span>
                               </li>
                             ))}
@@ -226,6 +229,7 @@ export default async function DatabasePage({ params }: { params: Promise<{ id: s
                     return manageable ? (
                       <ManagedRoleRow
                         key={role.id}
+                        engine={database.engine}
                         databaseId={database.id}
                         roleId={role.id}
                         roleName={role.roleName}
@@ -248,7 +252,11 @@ export default async function DatabasePage({ params }: { params: Promise<{ id: s
         {manageable && (
           <Card
             title="Nueva credencial"
-            description="Un rol de Postgres con su contraseña generada por keel y acceso a los schemas que elijas. Las bases y schemas se leen en vivo con las credenciales de admin."
+            description={
+              mongo
+                ? "Un usuario de MongoDB con su contraseña generada por keel y un rol en cada base que elijas. Las bases se leen en vivo con las credenciales de admin."
+                : "Un rol de Postgres con su contraseña generada por keel y acceso a los schemas que elijas. Las bases y schemas se leen en vivo con las credenciales de admin."
+            }
           >
             {browseError ? (
               <p className="error" role="alert">
@@ -257,6 +265,7 @@ export default async function DatabasePage({ params }: { params: Promise<{ id: s
             ) : (
               <NewRoleForm
                 databaseId={database.id}
+                engine={database.engine}
                 objects={objects}
                 scopes={scopes}
                 defaultDatabase={database.databaseName}
@@ -269,11 +278,11 @@ export default async function DatabasePage({ params }: { params: Promise<{ id: s
           <Card
             className="card-danger"
             title="Desvincular"
-            description="keel olvida esta base, sus credenciales de admin y la lista de roles. Los roles siguen existiendo en Postgres: revócalos antes si ya no se usan."
+            description={`keel olvida esta base, sus credenciales de admin y la lista de credenciales. Siguen existiendo en ${engine}: revócalas antes si ya no se usan.`}
             action={
               <form action={unlinkDatabaseAction}>
                 <input type="hidden" name="databaseId" value={database.id} />
-                <ConfirmButton message={`¿Desvincular ${database.name}? Los roles quedan en Postgres.`}>
+                <ConfirmButton message={`¿Desvincular ${database.name}? Las credenciales quedan en ${engine}.`}>
                   <IconTrash />
                   Desvincular
                 </ConfirmButton>

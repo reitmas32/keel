@@ -3,7 +3,7 @@ import {
   DokployError,
   type DokployTarget,
   HttpDokployClient,
-  parseDokployPostgres,
+  parseDokployDatabase,
   parseDokployServiceUrl,
   setEnvVariable,
   upsertEnvVariable,
@@ -376,14 +376,18 @@ describe("HttpDokployClient — services", () => {
   });
 });
 
-describe("Postgres services and env writes", () => {
-  it("parses a Postgres URL or a bare id", () => {
+describe("database services and env writes", () => {
+  it("parses a Postgres or MongoDB URL, or a bare id", () => {
     expect(
-      parseDokployPostgres("https://d.example.com/dashboard/project/p/environment/e/services/postgres/pgA_1-x"),
-    ).toBe("pgA_1-x");
-    expect(parseDokployPostgres(" pgA_1-x ")).toBe("pgA_1-x");
-    expect(parseDokployPostgres("https://d.example.com/dashboard/project/p/services/compose/c1")).toBeUndefined();
-    expect(parseDokployPostgres("")).toBeUndefined();
+      parseDokployDatabase("https://d.example.com/dashboard/project/p/environment/e/services/postgres/pgA_1-x"),
+    ).toEqual({ engine: "postgres", id: "pgA_1-x" });
+    expect(parseDokployDatabase("https://d.example.com/dashboard/project/p/services/mongo/mg1")).toEqual({
+      engine: "mongo",
+      id: "mg1",
+    });
+    expect(parseDokployDatabase(" pgA_1-x ")).toEqual({ engine: null, id: "pgA_1-x" });
+    expect(parseDokployDatabase("https://d.example.com/dashboard/project/p/services/compose/c1")).toBeUndefined();
+    expect(parseDokployDatabase("")).toBeUndefined();
   });
 
   it("upserts a variable, appending it when missing and inserting the value literally", () => {
@@ -417,8 +421,9 @@ describe("Postgres services and env writes", () => {
         calls,
       ),
     );
-    expect(await client.findPostgres("pg1")).toEqual({
+    expect(await client.findDatabase("postgres", "pg1")).toEqual({
       id: "pg1",
+      engine: "postgres",
       name: "konectus-db",
       appName: "dev-konectus-db-a1",
       internalPort: 5432,
@@ -433,7 +438,38 @@ describe("Postgres services and env writes", () => {
     });
     expect(calls[0]?.url).toBe("/api/postgres.one?postgresId=pg1");
     const missing = new HttpDokployClient("https://d.example.com", "key", fakeFetch({}, []));
-    expect(await missing.findPostgres("nope")).toBeUndefined();
+    expect(await missing.findDatabase("postgres", "nope")).toBeUndefined();
+  });
+
+  it("reads a MongoDB from mongo.one: port 27017 and its users in admin", async () => {
+    const calls: Call[] = [];
+    const client = new HttpDokployClient(
+      "https://d.example.com",
+      "key",
+      fakeFetch(
+        {
+          "mongo.one": {
+            mongoId: "mg1",
+            name: "events",
+            appName: "dev-events-mongo-c3",
+            databaseUser: "mongo",
+            databasePassword: "from-dokploy",
+            externalPort: null,
+            environment: { environmentId: "e1", name: "production", projectId: "p1", project: { name: "DEV" } },
+          },
+        },
+        calls,
+      ),
+    );
+    expect(await client.findDatabase("mongo", "mg1")).toMatchObject({
+      engine: "mongo",
+      appName: "dev-events-mongo-c3",
+      internalPort: 27017,
+      databaseName: "admin",
+      databaseUser: "mongo",
+      dashboardUrl: "https://d.example.com/dashboard/project/p1/environment/e1/services/mongo/mg1",
+    });
+    expect(calls[0]?.url).toBe("/api/mongo.one?mongoId=mg1");
   });
 
   it("writes an env variable to an application, keeping its build args, or to a compose", async () => {

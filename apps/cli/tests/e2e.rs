@@ -1954,6 +1954,14 @@ fn database_json() -> Value {
     })
 }
 
+fn mongo_json() -> Value {
+    json!({
+        "id": "db2", "name": "eventos", "engine": "mongo", "dokployUrl": "https://dokploy.example.com/…/mongo/mg1",
+        "dokployId": "mg1", "host": "shop-mongo-x2", "port": 27017, "databaseName": "admin",
+        "connectHost": null, "connectPort": null, "admin": null, "createdAt": "2026-11-01T10:00:00Z", "roleCount": 0
+    })
+}
+
 fn role_json() -> Value {
     json!({
         "id": "r1", "roleName": "hooks", "grants": [{"database": "shop", "schema": "public", "level": "read"}],
@@ -1967,8 +1975,9 @@ async fn fake_database_keel() -> MockServer {
     Mock::given(method("GET"))
         .and(path("/databases"))
         .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"enabled": true, "databases": [database_json()]})),
+            ResponseTemplate::new(200).set_body_json(
+                json!({"enabled": true, "databases": [database_json(), mongo_json()]}),
+            ),
         )
         .mount(&keel)
         .await;
@@ -1990,6 +1999,16 @@ async fn fake_database_keel() -> MockServer {
         .and(path("/databases/db1/roles"))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "role": role_json(), "written": "acme/app · stg → POSTGRES_DSN (nueva)", "warnings": []
+        })))
+        .mount(&keel)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/databases/db2/roles"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "role": {"id": "r2", "roleName": "hooks", "grants": [{"database": "eventos", "schema": "", "level": "readwrite"}],
+                     "env": null, "createdBy": "ana", "createdAt": "2026-11-01T10:00:00Z", "rotatedAt": null},
+            "warnings": [], "password": "M0ngoPasswordFromKeel00000000000",
+            "dsn": "mongodb://hooks:M0ngoPasswordFromKeel00000000000@shop-mongo-x2:27017/eventos?authSource=admin"
         })))
         .mount(&keel)
         .await;
@@ -2032,6 +2051,38 @@ async fn db_manages_database_credentials_through_keel() {
             && text.contains("shop.public:read")
             && text.contains("POSTGRES_DSN"),
         "{text}"
+    );
+
+    let list = stdout_of(&w.keel(&w.outside, &["db", "list"]));
+    assert!(
+        list.contains("MongoDB") && list.contains("Postgres"),
+        "{list}"
+    );
+
+    // MongoDB: an access is base:nivel, sent as the schema for keel to read as the database.
+    let mongo = w.keel(
+        &w.outside,
+        &[
+            "db",
+            "create",
+            "eventos",
+            "hooks",
+            "-a",
+            "eventos:readwrite",
+        ],
+    );
+    assert!(mongo.status.success(), "{}", stdout_of(&mongo));
+    assert!(
+        stdout_of(&mongo).contains("mongodb://hooks:"),
+        "{}",
+        stdout_of(&mongo)
+    );
+    let sent: Value =
+        serde_json::from_slice(&requests_to(&keel, "POST", "/databases/db2/roles").await[0].body)
+            .unwrap();
+    assert_eq!(
+        sent["grants"],
+        json!([{"schema": "eventos", "level": "readwrite"}])
     );
 
     let missing = w.keel(&w.outside, &["db", "show", "nope", "--json"]);

@@ -261,10 +261,10 @@ pub enum Command {
         #[arg(long)]
         workflow: bool,
     },
-    /// Bases de datos: Postgres de Dokploy cuyos roles keel crea, rota y revoca.
+    /// Bases de datos: Postgres y MongoDB de Dokploy cuyos usuarios keel crea, rota y revoca.
     #[command(
         visible_alias = "database",
-        after_help = "Ejemplos:\n  keel db link https://dokploy…/services/postgres/<id> --name pagos\n  keel db admin pagos --from-dokploy\n  keel db create pagos webhooks_dev --access public:read --access hooks:owner -s dev --env POSTGRES_DSN\n  keel db create pagos reportes --access konectus.public:read   (muestra el DSN una vez)\n  keel db rotate pagos webhooks_dev -y\n\nLas contraseñas las genera keel; solo se muestran una vez y nunca pasan por argv.\nCambiar algo exige ser admin de keel y KEEL_SECRETS_KEY en el servidor."
+        after_help = "Ejemplos:\n  keel db link https://dokploy…/services/postgres/<id> --name pagos\n  keel db admin pagos --from-dokploy\n  keel db create pagos webhooks_dev --access public:read --access hooks:owner -s dev --env POSTGRES_DSN\n  keel db create pagos reportes --access konectus.public:read   (muestra el DSN una vez)\n  keel db rotate pagos webhooks_dev -y\n  keel db create eventos hooks -a eventos:readwrite -a hooks:owner -s dev   (MongoDB: base:nivel, DSN en MONGO_URL)\n\nLas contraseñas las genera keel; solo se muestran una vez y nunca pasan por argv.\nCambiar algo exige ser admin de keel y KEEL_SECRETS_KEY en el servidor."
     )]
     Db {
         #[command(subcommand)]
@@ -399,14 +399,14 @@ pub enum DbCommand {
         /// Nombre o id de la base en keel.
         db: String,
     },
-    /// Vincula un Postgres de Dokploy por su URL o id (admin de keel).
+    /// Vincula un Postgres o MongoDB de Dokploy por su URL o id (admin de keel).
     Link {
-        /// URL del Postgres en Dokploy (…/services/postgres/<id>) o su id.
+        /// URL de la base en Dokploy (…/services/postgres/<id> o …/services/mongo/<id>) o su id.
         dokploy: String,
         /// Nombre en keel (por defecto proyecto/entorno/servicio).
         #[arg(long)]
         name: Option<String>,
-        /// Host por el que keel alcanza el Postgres si no es el interno de Dokploy
+        /// Host por el que keel alcanza la base si no es el interno de Dokploy
         /// (p. ej. su IP de Tailscale).
         #[arg(long, value_name = "HOST")]
         connect_host: Option<String>,
@@ -424,7 +424,7 @@ pub enum DbCommand {
         #[arg(long, value_name = "PUERTO")]
         connect_port: Option<String>,
     },
-    /// keel olvida la base y sus credenciales; los roles siguen en Postgres.
+    /// keel olvida la base y sus credenciales; los usuarios siguen en la base.
     Unlink {
         db: String,
         /// No pedir confirmación (obligatorio sin terminal interactiva).
@@ -435,7 +435,7 @@ pub enum DbCommand {
     /// la conexión antes.
     Admin {
         db: String,
-        /// Usa el usuario y la contraseña con que Dokploy creó el Postgres.
+        /// Usa el usuario y la contraseña con que Dokploy creó la base.
         #[arg(long, conflicts_with_all = ["user", "password_stdin", "forget"])]
         from_dokploy: bool,
         /// Usuario admin; la contraseña se pregunta sin eco o llega por --password-stdin.
@@ -448,7 +448,7 @@ pub enum DbCommand {
         #[arg(long)]
         forget: bool,
     },
-    /// Bases y schemas que ve el admin, en vivo.
+    /// Bases (y schemas, en Postgres) que ve el admin, en vivo.
     Schemas { db: String },
     /// Crea un rol con contraseña generada por keel y escribe su DSN en el env de un
     /// scope (--scope) o lo muestra una vez.
@@ -457,6 +457,7 @@ pub enum DbCommand {
         /// Nombre del rol (minúsculas, números y _); si se omite, se pregunta.
         role: Option<String>,
         /// Acceso [base.]schema:nivel (read, readwrite u owner de un schema nuevo).
+        /// En MongoDB es base:nivel (owner: rol dbOwner, la base puede ser nueva).
         /// Se puede repetir; sin él se pregunta.
         #[arg(short = 'a', long = "access", value_name = "[BASE.]SCHEMA:NIVEL", value_parser = crate::keel::db::parse_access)]
         access: Vec<crate::keel::db::Access>,
@@ -466,7 +467,7 @@ pub enum DbCommand {
         /// Repo del scope (owner/nombre), si no es el de esta carpeta.
         #[arg(long, requires = "scope")]
         repo: Option<String>,
-        /// Variable del DSN (POSTGRES_DSN por defecto).
+        /// Variable del DSN (POSTGRES_DSN por defecto; MONGO_URL en MongoDB).
         #[arg(long = "env", value_name = "VARIABLE", requires = "scope")]
         env: Option<String>,
     },
@@ -477,7 +478,7 @@ pub enum DbCommand {
         #[arg(short = 'y', long)]
         yes: bool,
     },
-    /// Borra el rol en Postgres (lo que posee pasa al admin) y keel lo olvida.
+    /// Borra el usuario de la base (en Postgres, lo que posee pasa al admin) y keel lo olvida.
     Revoke {
         db: String,
         role: String,

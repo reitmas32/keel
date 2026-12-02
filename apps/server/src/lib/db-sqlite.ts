@@ -200,7 +200,7 @@ CREATE TABLE IF NOT EXISTS notification_channels (
   created_at    TEXT NOT NULL
 );
 
--- v0.16.0: a database project points at a Postgres service of Dokploy. \`host\`/\`port\` are its internal address (what
+-- v0.16.0: a database project points at a Postgres or MongoDB service of Dokploy (\`engine\`). \`host\`/\`port\` are its internal address (what
 -- the DSNs keel writes use); \`connect_host\`/\`connect_port\` override where keel itself connects (Tailscale, another
 -- server). Secrets are AES-256-GCM with KEEL_SECRETS_KEY (see secrets.ts), never plaintext.
 CREATE TABLE IF NOT EXISTS databases (
@@ -208,6 +208,7 @@ CREATE TABLE IF NOT EXISTS databases (
   name             TEXT NOT NULL,
   dokploy_url      TEXT NOT NULL,
   dokploy_id       TEXT NOT NULL UNIQUE,
+  engine           TEXT NOT NULL DEFAULT 'postgres',
   host             TEXT NOT NULL,
   port             INTEGER NOT NULL,
   database_name    TEXT NOT NULL,
@@ -220,7 +221,7 @@ CREATE TABLE IF NOT EXISTS databases (
   created_at       TEXT NOT NULL
 );
 
--- v0.16.0: the Postgres roles keel created in a database project, with what they can reach (JSON) and the scope whose
+-- v0.16.0: the Postgres roles (or MongoDB users) keel created in a database project, with what they can reach (JSON) and the scope whose
 -- env holds their DSN, if any.
 CREATE TABLE IF NOT EXISTS database_roles (
   id           TEXT PRIMARY KEY,

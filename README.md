@@ -362,7 +362,7 @@ Crear la app y rotar su token desde la CLI necesita un servidor de keel v0.8.0 o
 
 ## Bases de datos
 
-Además de apps (repos), keel puede gestionar las **credenciales de un Postgres de Dokploy**: crear un rol por servicio con acceso solo a los schemas que necesita, escribir su DSN en el env de un scope sin que nadie lo vea, rotar su contraseña y revocarlo. Todo queda en **Auditoría** y solo lo hacen los **admins** de keel (los demás miembros ven la base y sus roles, nunca una contraseña).
+Además de apps (repos), keel puede gestionar las **credenciales de un Postgres o un MongoDB de Dokploy**: crear un usuario por servicio con acceso solo a los schemas (o bases, en MongoDB) que necesita, escribir su DSN en el env de un scope sin que nadie lo vea, rotar su contraseña y revocarlo. Todo queda en **Auditoría** y solo lo hacen los **admins** de keel (los demás miembros ven la base y sus roles, nunca una contraseña).
 
 ### La llave: `KEEL_SECRETS_KEY`
 
@@ -376,15 +376,15 @@ Define `KEEL_SECRETS_KEY` en el Environment de keel y redespliega. **Sin ella el
 
 Para **rotar la llave**, ponle un id a cada una y la nueva primero: `KEEL_SECRETS_KEY=k2:<nueva>,k1:<vieja>`. La primera cifra y todas descifran; al arrancar keel re-cifra con la nueva lo que tenía con la vieja. Cuando el log diga `secrets.reencrypted`, puedes quitar la vieja. Una llave sin id recibe uno derivado de ella misma.
 
-### Vincular un Postgres
+### Vincular un Postgres o un MongoDB
 
-En **Apps → Bases de datos → Vincular base de datos**, pega la URL del Postgres en Dokploy (`…/services/postgres/<id>`) o su id. keel lee de Dokploy (`postgres.one`) su host interno (el `appName`), el puerto 5432 y la base con que se creó.
+En **Apps → Bases de datos → Vincular base de datos**, pega la URL de la base en Dokploy (`…/services/postgres/<id>` o `…/services/mongo/<id>`) o su id (keel lo busca como Postgres y como MongoDB). keel lee de Dokploy (`postgres.one` / `mongo.one`) su host interno (el `appName`), el puerto (5432 o 27017) y, en Postgres, la base con que se creó.
 
 **Red: keel tiene que alcanzar el puerto del Postgres.** Por defecto keel se conecta al host interno, que solo resuelve en la red de Dokploy **del mismo servidor**. Si keel corre en otro servidor que la base (p.ej. el keel de Konectus en el servidor OPS y las bases de dev en DEV 1), configura en la base un **host y puerto de conexión** que keel sí alcance: la IP de Tailscale del servidor de la base y el puerto publicado del Postgres (*External Port* en Dokploy). Los DSN que keel escribe siguen usando el host interno, que es lo que ven los servicios del mismo servidor.
 
 ### Credenciales de admin (opcionales)
 
-Sin credenciales de admin la base solo se ve. Para gestionar roles, guarda las de un usuario con `SUPERUSER` o `CREATEROLE`:
+Sin credenciales de admin la base solo se ve. Para gestionar usuarios, guarda las de uno con `SUPERUSER` o `CREATEROLE` (Postgres) o con el rol `root` o `userAdminAnyDatabase` en `admin` (MongoDB):
 
 - **Usar las de Dokploy**: el usuario y la contraseña con que Dokploy creó el Postgres (su superusuario), si `postgres.one` las expone.
 - **Escribirlas** a mano.
@@ -406,6 +406,10 @@ En la base, **Nueva credencial**:
 
 Cada credencial se lista con su acceso y dónde está su DSN. **Rotar** cambia la contraseña (`ALTER ROLE`) y reescribe el DSN del scope vinculado, o muestra la nueva una vez. **Revocar** le quita todo (`REASSIGN OWNED` al admin + `DROP OWNED`) y borra el rol (`DROP ROLE`): sus schemas y datos pasan al admin, no se borran. Desvincular la base no borra roles en Postgres.
 
+### MongoDB
+
+En un MongoDB no hay schemas: cada acceso es una **base** con un nivel, que keel convierte en un rol de MongoDB sobre esa base: **solo lectura** → `read`, **lectura y escritura** → `readWrite` (también crea colecciones e índices), **dueño** → `dbOwner` (la base puede ser nueva: MongoDB la crea con la primera escritura). keel crea el usuario en `admin` (`createUser`), así que su DSN es `mongodb://usuario:contraseña@<host interno>:27017/<primera base>?authSource=admin`, y por defecto va a la variable `MONGO_URL`. Rotar es `updateUser`; revocar, `dropUser` (sus bases y datos se quedan). Con un MongoDB en réplica (`replicaSets` en Dokploy) keel se conecta directo al nodo que le indicas.
+
 keel manda a Postgres la contraseña ya hasheada (verificador SCRAM-SHA-256), así que un Postgres con `log_statement = ddl` no la escribe en su log, y keel no la escribe en los suyos.
 
 ### Desde la CLI: `keel db`
@@ -423,11 +427,12 @@ keel db admin pagos --forget
 keel db schemas pagos                                    # bases y schemas que ve el admin, en vivo
 keel db create pagos webhooks_dev -a public:read -a hooks:owner -s dev [--env POSTGRES_DSN] [--repo owner/nombre]
 keel db create pagos reportes -a konectus.public:read    # sin -s: muestra contraseña y DSN una vez
+keel db create eventos hooks -a eventos:readwrite -a hooks:owner -s dev   # MongoDB: base:nivel, DSN en MONGO_URL
 keel db rotate pagos webhooks_dev -y
 keel db revoke pagos webhooks_dev -y
 ```
 
-- `--access` / `-a` es `[base.]schema:nivel`, con nivel `read`, `readwrite` u `owner` (un schema nuevo, suyo); sin base, la de la base vinculada. En una terminal, sin `-a`, se eligen de la lista en vivo.
+- `--access` / `-a` es `[base.]schema:nivel`, con nivel `read`, `readwrite` u `owner` (un schema nuevo, suyo); sin base, la de la base vinculada. En MongoDB es `base:nivel`. En una terminal, sin `-a`, se eligen de la lista en vivo.
 - Con `-s` el DSN va al env de ese scope del repo de esta carpeta (o de `--repo`) y no se muestra; sin `-s`, o si escribirlo falla, la contraseña y el DSN se muestran una vez (también en `--json`).
 - La contraseña de admin nunca va por argv: se escribe sin eco o llega por `--password-stdin`.
 - `rotate`, `revoke` y `unlink` piden confirmación; sin terminal exigen `-y` (código 32).
@@ -479,7 +484,7 @@ templates/      Workflow de GitHub para los repos que se despliegan con keel
 
 Para el servidor en local, copia `apps/server/.env.example` a `apps/server/.env` y ejecuta `pnpm --filter @keel/server dev`.
 
-Los tests de Postgres usan PGlite (Postgres en WASM, sin Docker). Para correrlos contra un servidor real, define `TEST_POSTGRES_DSN=postgres://…` (cada contexto de test usa su propio schema); así lo hace el CI con `postgres:17`.
+Los tests de Postgres usan PGlite (Postgres en WASM, sin Docker). Para correrlos contra un servidor real, define `TEST_POSTGRES_DSN=postgres://…` (cada contexto de test usa su propio schema); así lo hace el CI con `postgres:17`. Los tests de MongoDB usan un MongoDB falso en memoria, o uno real con `TEST_MONGO_URL=mongodb://<root>:<pass>@host:27017` (el CI usa `mongo:7.0`).
 
 ### Publicar una versión de keel
 
@@ -500,5 +505,5 @@ El token se crea en Docker Hub → Account settings → Personal access tokens.
 - Application solo con proveedor Docker; Compose solo si la imagen toma el tag de una variable de su Environment.
 - Con `KEEL_API_AUTH=optional` (por defecto), cualquiera que alcance la API puede pedir un deploy con el rol `KEEL_ANONYMOUS_ROLE` (solo se ejecuta si el CI de ese commit pasó). Usa `required` para que los roles apliquen a todos.
 - El worker corre dentro del proceso de Next.js. Con SQLite, una sola réplica por instancia; con Postgres pueden ser varias.
-- Bases de datos: solo Postgres, y keel tiene que alcanzar su puerto (red interna del mismo servidor, Tailscale o un puerto publicado). Se gestionan desde el admin o con `keel db`.
+- Bases de datos: Postgres y MongoDB (no MySQL, MariaDB ni Redis), y keel tiene que alcanzar su puerto (red interna del mismo servidor, Tailscale o un puerto publicado). Se gestionan desde el admin o con `keel db`.
 - En Windows, las carpetas de `~/.keel` se llaman `github.com_<org>` (`:` no es válido en un nombre de archivo).

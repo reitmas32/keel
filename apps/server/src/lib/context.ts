@@ -4,6 +4,7 @@ import { openDb } from "./db";
 import { type DokployClient, HttpDokployClient } from "./dokploy";
 import { type Env, loadEnv } from "./env";
 import { errorFields, logger } from "./log";
+import { type MongoConnector, nodeMongoConnector } from "./mongo-admin";
 import { type Notifier, WebhookNotifier } from "./notify";
 import { tracedFetch } from "./outbound";
 import { nodePgConnector, type PgConnector } from "./pg-admin";
@@ -23,6 +24,7 @@ export interface AppContext {
   keyring: Keyring | null;
   /** Opens connections to the Postgres of database projects. */
   pg: PgConnector;
+  mongo: MongoConnector;
   now: () => Date;
 }
 
@@ -58,7 +60,18 @@ async function createContext(): Promise<AppContext> {
     });
     if (reencrypted > 0) logger.info("secrets.reencrypted", { count: reencrypted, keyId: keyring.primaryId });
   }
-  return { env, store, dokploy, worker, notifier, accounts, keyring, pg: nodePgConnector, now: () => new Date() };
+  return {
+    env,
+    store,
+    dokploy,
+    worker,
+    notifier,
+    accounts,
+    keyring,
+    pg: nodePgConnector,
+    mongo: nodeMongoConnector,
+    now: () => new Date(),
+  };
 }
 
 export function getContext(): Promise<AppContext> {

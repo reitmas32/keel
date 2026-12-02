@@ -1,6 +1,6 @@
-//! `keel db`: the database projects of keel (Postgres services of Dokploy whose
+//! `keel db`: the database projects of keel (Postgres or MongoDB services of Dokploy whose
 //! roles keel creates, rotates and revokes). Everything goes through the keel
-//! server (`/api/databases`): the CLI never connects to Postgres, and the
+//! server (`/api/databases`): the CLI never connects to the database, and the
 //! passwords it shows come from keel once, right after it generates them.
 
 use crate::dokploy::print_json;
@@ -145,18 +145,23 @@ impl Db {
     /// The id of a database by id or name. Names usually have `/`
     /// (`proyecto/entorno/pg`), which proxies may not pass inside a path, so
     /// the CLI always sends the id.
-    async fn resolve(&self, reference: &str) -> Result<String> {
+    async fn resolve_id(&self, reference: &str) -> Result<String> {
+        Ok(str_of(&self.resolve(reference).await?, "id").to_owned())
+    }
+
+    /// The database (as `GET /databases` lists it) by id or name.
+    async fn resolve(&self, reference: &str) -> Result<Value> {
         let out = self.call(Method::GET, "", None).await?;
         let databases = out["databases"].as_array().cloned().unwrap_or_default();
         if let Some(d) = databases.iter().find(|d| str_of(d, "id") == reference) {
-            return Ok(str_of(d, "id").to_owned());
+            return Ok(d.clone());
         }
         let matches: Vec<&Value> = databases
             .iter()
             .filter(|d| str_of(d, "name") == reference)
             .collect();
         match matches.as_slice() {
-            [one] => Ok(str_of(one, "id").to_owned()),
+            [one] => Ok((*one).clone()),
             [] => Err(fail(
                 Kind::ServiceNotFound,
                 format!(
@@ -205,6 +210,19 @@ fn confirm_or_yes(ctx: &Ctx, yes: bool, question: &str) -> Result<()> {
 
 fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
+}
+
+fn is_mongo(database: &Value) -> bool {
+    database["engine"] == "mongo"
+}
+
+/// `Postgres` or `MongoDB` (servers from before MongoDB only had Postgres).
+fn engine_label(database: &Value) -> &'static str {
+    if is_mongo(database) {
+        "MongoDB"
+    } else {
+        "Postgres"
+    }
 }
 
 pub async fn db(ctx: &Ctx, action: DbAction) -> Result<()> {
@@ -272,7 +290,7 @@ pub async fn db(ctx: &Ctx, action: DbAction) -> Result<()> {
             let out = db
                 .call(
                     Method::PATCH,
-                    &format!("/{}", seg(&db.resolve(&name).await?)),
+                    &format!("/{}", seg(&db.resolve_id(&name).await?)),
                     Some(Value::Object(body)),
                 )
                 .await?;
@@ -287,13 +305,13 @@ pub async fn db(ctx: &Ctx, action: DbAction) -> Result<()> {
                 ctx,
                 yes,
                 &format!(
-                    "¿Desvincular {name}? keel olvida sus credenciales; los roles quedan en Postgres."
+                    "¿Desvincular {name}? keel olvida sus credenciales; los usuarios quedan en la base."
                 ),
             )?;
             let out = db
                 .call(
                     Method::DELETE,
-                    &format!("/{}", seg(&db.resolve(&name).await?)),
+                    &format!("/{}", seg(&db.resolve_id(&name).await?)),
                     None,
                 )
                 .await?;
@@ -308,7 +326,7 @@ pub async fn db(ctx: &Ctx, action: DbAction) -> Result<()> {
                 .map(|a| a.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
             if !kept.is_empty() {
-                ui::warn(&format!("Siguen en Postgres: {}.", kept.join(", ")));
+                ui::warn(&format!("Siguen en la base: {}.", kept.join(", ")));
             }
             Ok(())
         }
@@ -323,7 +341,7 @@ pub async fn db(ctx: &Ctx, action: DbAction) -> Result<()> {
             let out = db
                 .call(
                     Method::GET,
-                    &format!("/{}/schemas", seg(&db.resolve(&name).await?)),
+                    &format!("/{}/schemas", seg(&db.resolve_id(&name).await?)),
                     None,
                 )
                 .await?;
@@ -357,7 +375,7 @@ pub async fn db(ctx: &Ctx, action: DbAction) -> Result<()> {
                     Method::POST,
                     &format!(
                         "/{}/roles/{}/rotate",
-                        seg(&db.resolve(&name).await?),
+                        seg(&db.resolve_id(&name).await?),
                         seg(&role)
                     ),
                     None,
@@ -374,13 +392,17 @@ pub async fn db(ctx: &Ctx, action: DbAction) -> Result<()> {
                 ctx,
                 yes,
                 &format!(
-                    "¿Revocar {role}? keel borra el rol en Postgres (lo que posee pasa al admin)."
+                    "¿Revocar {role}? keel lo borra de la base (en Postgres, lo que posee pasa al admin)."
                 ),
             )?;
             let out = db
                 .call(
                     Method::DELETE,
-                    &format!("/{}/roles/{}", seg(&db.resolve(&name).await?), seg(&role)),
+                    &format!(
+                        "/{}/roles/{}",
+                        seg(&db.resolve_id(&name).await?),
+                        seg(&role)
+                    ),
                     None,
                 )
                 .await?;
@@ -390,11 +412,9 @@ pub async fn db(ctx: &Ctx, action: DbAction) -> Result<()> {
                 );
             }
             if out["existed"].as_bool().unwrap_or(true) {
-                ui::success(&format!("{role} revocado y borrado de Postgres."));
+                ui::success(&format!("{role} revocado y borrado de la base."));
             } else {
-                ui::info(&format!(
-                    "{role} ya no existía en Postgres; keel lo olvidó."
-                ));
+                ui::info(&format!("{role} ya no existía en la base; keel lo olvidó."));
             }
             Ok(())
         }
@@ -443,8 +463,9 @@ async fn list(ctx: &Ctx, db: &Db) -> Result<()> {
             None => c.yellow("sin admin"),
         };
         println!(
-            "{}  {}  {} · {} credencial(es)",
+            "{}  {:<8}  {}  {} · {} credencial(es)",
             c.bold(&ui::pad_end(str_of(d, "name"), width)),
+            engine_label(d),
             c.dim(&format!(
                 "{}:{}/{}",
                 str_of(d, "host"),
@@ -463,13 +484,10 @@ fn grants_label(grants: &Value) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|g| {
-            format!(
-                "{}.{}:{}",
-                str_of(g, "database"),
-                str_of(g, "schema"),
-                str_of(g, "level")
-            )
+        .map(|g| match str_of(g, "schema") {
+            // MongoDB: an access is a database.
+            "" => format!("{}:{}", str_of(g, "database"), str_of(g, "level")),
+            schema => format!("{}.{schema}:{}", str_of(g, "database"), str_of(g, "level")),
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -479,7 +497,7 @@ async fn show(ctx: &Ctx, db: &Db, name: &str) -> Result<()> {
     let out = db
         .call(
             Method::GET,
-            &format!("/{}", seg(&db.resolve(name).await?)),
+            &format!("/{}", seg(&db.resolve_id(name).await?)),
             None,
         )
         .await?;
@@ -490,7 +508,7 @@ async fn show(ctx: &Ctx, db: &Db, name: &str) -> Result<()> {
     }
     let c = ctx.colors();
     let d = &out["database"];
-    println!("{}", c.bold(str_of(d, "name")));
+    println!("{}  {}", c.bold(str_of(d, "name")), c.dim(engine_label(d)));
     println!(
         "  host interno  {}:{}  base {}",
         str_of(d, "host"),
@@ -563,7 +581,7 @@ async fn admin(
     password_stdin: bool,
     forget: bool,
 ) -> Result<()> {
-    let path = format!("/{}/admin", seg(&db.resolve(name).await?));
+    let path = format!("/{}/admin", seg(&db.resolve_id(name).await?));
     if forget {
         db.call(Method::DELETE, &path, None).await?;
         if ctx.json {
@@ -577,9 +595,7 @@ async fn admin(
     } else {
         let user = match user {
             Some(u) => u,
-            None if ui::interactive() && !ctx.json => {
-                ui::ask("Usuario admin de Postgres", "postgres")?
-            }
+            None if ui::interactive() && !ctx.json => ui::ask("Usuario admin", "postgres o mongo")?,
             None => return Err(need_terminal("--user o --from-dokploy")),
         };
         // Never from argv: it would stay in the shell history and in `ps`.
@@ -597,7 +613,7 @@ async fn admin(
         return print_json(&json!({"ok": true, "admin": out}));
     }
     ui::success(&format!(
-        "Conectado como {}{} a Postgres {}. Credenciales guardadas cifradas en keel.",
+        "Conectado como {}{} (versión {}). Credenciales guardadas cifradas en keel.",
         str_of(&out, "user"),
         if out["superuser"] == true {
             " (superusuario)"
@@ -609,8 +625,9 @@ async fn admin(
     Ok(())
 }
 
-/// Asks for the accesses at the terminal, from the databases and schemas keel sees live.
-async fn pick_access(db: &Db, id: &str) -> Result<Vec<Access>> {
+/// Asks for the accesses at the terminal, from the databases and schemas keel
+/// sees live. In MongoDB an access is a database (an owner's may be new).
+async fn pick_access(db: &Db, id: &str, mongo: bool) -> Result<Vec<Access>> {
     let out = db
         .call(Method::GET, &format!("/{}/schemas", seg(id)), None)
         .await?;
@@ -635,10 +652,38 @@ async fn pick_access(db: &Db, id: &str) -> Result<Vec<Access>> {
     if databases.is_empty() {
         return Err(fail(
             Kind::Error,
-            "keel no ve ninguna base en este Postgres.",
+            "keel no ve ninguna base en este servidor.",
         ));
     }
     let mut access = Vec::new();
+    if mongo {
+        loop {
+            let level_options: Vec<(String, Option<String>)> = vec![
+                ("read".into(), Some("rol read".into())),
+                ("readwrite".into(), Some("rol readWrite".into())),
+                (
+                    "owner".into(),
+                    Some("rol dbOwner, en una base nueva o existente".into()),
+                ),
+            ];
+            let level = LEVELS[ui::select("Nivel", &level_options, 0)?].to_owned();
+            let database = if level == "owner" {
+                ui::ask("Base", "webhooks")?
+            } else {
+                let options: Vec<(String, Option<String>)> =
+                    databases.iter().map(|(d, _)| (d.clone(), None)).collect();
+                databases[ui::select("Base", &options, 0)?].0.clone()
+            };
+            access.push(Access {
+                database: Some(database),
+                schema: String::new(),
+                level,
+            });
+            if !ui::confirm("¿Agregar otra base?")? {
+                return Ok(access);
+            }
+        }
+    }
     loop {
         let options: Vec<(String, Option<String>)> =
             databases.iter().map(|(d, _)| (d.clone(), None)).collect();
@@ -678,7 +723,8 @@ async fn pick_access(db: &Db, id: &str) -> Result<Vec<Access>> {
 
 async fn create(ctx: &Ctx, db: &Db, args: CreateArgs) -> Result<()> {
     let interactive = ui::interactive() && !ctx.json;
-    let id = db.resolve(&args.db).await?;
+    let database = db.resolve(&args.db).await?;
+    let id = str_of(&database, "id").to_owned();
     let role = match args.role {
         Some(r) => r,
         None if interactive => ui::ask("Nombre del rol", "webhooks_dev")?,
@@ -687,9 +733,11 @@ async fn create(ctx: &Ctx, db: &Db, args: CreateArgs) -> Result<()> {
     let access = if !args.access.is_empty() {
         args.access
     } else if interactive {
-        pick_access(db, &id).await?
+        pick_access(db, &id, is_mongo(&database)).await?
     } else {
-        return Err(need_terminal("al menos un --access [base.]schema:nivel"));
+        return Err(need_terminal(
+            "al menos un --access [base.]schema:nivel (base:nivel en MongoDB)",
+        ));
     };
     let mut body = json!({
         "roleName": role,

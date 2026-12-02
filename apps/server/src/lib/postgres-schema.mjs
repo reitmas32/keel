@@ -319,13 +319,14 @@ export const POSTGRES_MIGRATIONS = [
     version: 10,
     name: "proyectos de base de datos y sus roles",
     statements: [
-      // host/port: the service's internal address (for DSNs); connect_*: where keel connects, when it differs.
+      // engine: postgres or mongo. host/port: the service's internal address (for DSNs); connect_*: where keel connects, when it differs.
       // admin_secret and database_roles.secret are AES-256-GCM (KEEL_SECRETS_KEY), never plaintext.
       `CREATE TABLE IF NOT EXISTS databases (
         id               ${TEXT} PRIMARY KEY,
         name             ${TEXT} NOT NULL,
         dokploy_url      ${TEXT} NOT NULL,
         dokploy_id       ${TEXT} NOT NULL UNIQUE,
+        engine           ${TEXT} NOT NULL DEFAULT 'postgres',
         host             ${TEXT} NOT NULL,
         port             INTEGER NOT NULL,
         database_name    ${TEXT} NOT NULL,

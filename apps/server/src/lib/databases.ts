@@ -1,12 +1,31 @@
 import { randomUUID } from "node:crypto";
 import { type AuditActor, actorOf, type Principal } from "./access";
 import { requireAdmin } from "./admin";
-import { type DokployClient, DokployError, parseDokployPostgres } from "./dokploy";
+import {
+  DATABASE_ENGINES,
+  type DatabaseEngine,
+  type DokployClient,
+  type DokployDatabaseInfo,
+  DokployError,
+  ENGINE_LABELS,
+  parseDokployDatabase,
+} from "./dokploy";
 import { ApiError } from "./errors";
 import { errorFields, logger } from "./log";
 import {
+  buildMongoDsn,
+  checkMongoAdmin,
+  createMongoUser,
+  dropMongoUser,
+  listMongoDatabases,
+  type MongoConnector,
+  setMongoUserPassword,
+  validateMongoDatabase,
+} from "./mongo-admin";
+import {
   ACCESS_LEVELS,
   type AccessLevel,
+  type AdminCheck,
   buildDsn,
   checkAdmin,
   createRole,
@@ -25,7 +44,8 @@ import { redactString } from "./redact";
 import { type Keyring, SECRETS_KEY_MISSING, SecretsError } from "./secrets";
 import type { DatabaseProject, DatabaseRole, Scope, Store } from "./store";
 
-// Database projects: a Postgres service of Dokploy whose login roles keel creates, rotates and revokes. Like admin.ts,
+// Database projects: a Postgres or MongoDB service of Dokploy whose login roles (MongoDB users) keel creates, rotates
+// and revokes. Like admin.ts,
 // every function checks the role (global admin for anything that changes something) and leaves an audit entry, so it
 // can be tested without Next. Secrets are encrypted with KEEL_SECRETS_KEY before they reach the store and are never
 // in an audit entry, a log line or an error message.
@@ -36,6 +56,7 @@ export interface DatabaseDeps {
   /** Null without KEEL_SECRETS_KEY: database projects are off. */
   keyring: Keyring | null;
   pg: PgConnector;
+  mongo: MongoConnector;
   /** How the change reached keel, for the audit log: `{via: "admin"}` (the default) or `{via: "api", token}`. */
   via?: { via: "admin" | "api"; token?: string };
 }
@@ -45,6 +66,8 @@ const roleContext = (id: string) => `database-role:${id}`;
 
 const ENV_VARIABLE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const DEFAULT_DSN_VARIABLE = "POSTGRES_DSN";
+/** The variable a DSN goes to when none is given: `POSTGRES_DSN`, or `MONGO_URL` for MongoDB. */
+export const defaultDsnVariable = (engine: DatabaseEngine) => (engine === "mongo" ? "MONGO_URL" : DEFAULT_DSN_VARIABLE);
 
 function requireKeyring(keyring: Keyring | null): Keyring {
   if (!keyring) throw new ApiError(503, SECRETS_KEY_MISSING);
@@ -134,6 +157,53 @@ function parseHost(raw: string | null | undefined): string | null {
   return host;
 }
 
+/** What keel does in each engine; the connection is the admin's (for MongoDB, `database` is `admin`). */
+interface EngineOps {
+  check(c: PgConnection): Promise<AdminCheck>;
+  browse(c: PgConnection): Promise<{ database: string; schemas: string[]; error?: string }[]>;
+  create(
+    c: PgConnection,
+    input: { role: string; password: string; grants: DatabaseGrant[] },
+  ): Promise<{ warnings: string[] }>;
+  setPassword(c: PgConnection, role: string, password: string): Promise<void>;
+  drop(c: PgConnection, role: string, databases: string[]): Promise<{ existed: boolean }>;
+  dsn(c: { user: string; password: string; host: string; port: number; database: string }): string;
+}
+
+function engineOps(deps: Pick<DatabaseDeps, "pg" | "mongo">, engine: DatabaseEngine): EngineOps {
+  if (engine === "mongo") {
+    return {
+      check: (c) => checkMongoAdmin(deps.mongo, c),
+      browse: (c) => listMongoDatabases(deps.mongo, c),
+      create: (c, input) => createMongoUser(deps.mongo, c, input),
+      setPassword: (c, role, password) => setMongoUserPassword(deps.mongo, c, role, password),
+      drop: (c, role) => dropMongoUser(deps.mongo, c, role),
+      dsn: buildMongoDsn,
+    };
+  }
+  return {
+    check: (c) => checkAdmin(deps.pg, c),
+    browse: (c) => listDatabaseObjects(deps.pg, c),
+    create: (c, input) => createRole(deps.pg, c, input),
+    setPassword: (c, role, password) => setRolePassword(deps.pg, c, role, password),
+    drop: (c, role, databases) => dropRole(deps.pg, c, role, databases),
+    dsn: buildDsn,
+  };
+}
+
+/** The service behind a link: by its URL's engine, or by trying each engine for a bare id. */
+async function findService(
+  dokploy: DokployClient,
+  engine: DatabaseEngine | null,
+  id: string,
+): Promise<DokployDatabaseInfo | undefined> {
+  for (const candidate of engine ? [engine] : DATABASE_ENGINES) {
+    const service = await dokploy.findDatabase(candidate, id);
+    if (service) return service;
+  }
+  return undefined;
+}
+
 // --- projects ---
 
 export async function linkDatabaseAs(
@@ -144,21 +214,26 @@ export async function linkDatabaseAs(
 ): Promise<DatabaseProject> {
   requireAdmin(p, "vincular bases de datos");
   requireKeyring(deps.keyring);
-  const id = parseDokployPostgres(input.dokploy);
-  if (!id) {
+  const parsed = parseDokployDatabase(input.dokploy);
+  if (!parsed) {
     throw new ApiError(
       400,
-      "Pega la URL del Postgres en Dokploy (…/services/postgres/<id>) o su id. keel solo gestiona servicios Postgres.",
+      "Pega la URL de la base en Dokploy (…/services/postgres/<id> o …/services/mongo/<id>) o su id. keel gestiona Postgres y MongoDB.",
     );
   }
-  if (await deps.store.getDatabaseByDokployId(id)) throw new ApiError(409, "Ese Postgres ya está vinculado.");
-  const service = await guarded(() => deps.dokploy.findPostgres(id));
-  if (!service) throw new ApiError(404, `Dokploy no tiene un Postgres con id ${id}.`);
+  const { id } = parsed;
+  if (await deps.store.getDatabaseByDokployId(id)) throw new ApiError(409, "Esa base ya está vinculada.");
+  const service = await guarded(() => findService(deps.dokploy, parsed.engine, id));
+  if (!service) {
+    const what = parsed.engine ? `un ${ENGINE_LABELS[parsed.engine]}` : "un Postgres ni un MongoDB";
+    throw new ApiError(404, `Dokploy no tiene ${what} con id ${id}.`);
+  }
   const database = await deps.store.createDatabase(
     {
       name: input.name?.trim() || [service.project, service.environment, service.name].filter(Boolean).join("/"),
       dokployUrl: service.dashboardUrl,
       dokployId: id,
+      engine: service.engine,
       host: service.appName,
       port: service.internalPort,
       databaseName: service.databaseName,
@@ -172,7 +247,13 @@ export async function linkDatabaseAs(
     actorOf(p),
     "database.link",
     database,
-    { dokployId: id, host: database.host, port: database.port, databaseName: database.databaseName },
+    {
+      dokployId: id,
+      engine: database.engine,
+      host: database.host,
+      port: database.port,
+      databaseName: database.databaseName,
+    },
     now,
   );
   return database;
@@ -223,10 +304,13 @@ export async function setDatabaseAdminAs(
   let user: string;
   let password: string;
   if (input.source === "dokploy") {
-    const service = await guarded(() => deps.dokploy.findPostgres(database.dokployId));
-    if (!service) throw new ApiError(404, "Dokploy ya no tiene este Postgres.");
+    const service = await guarded(() => deps.dokploy.findDatabase(database.engine, database.dokployId));
+    if (!service) throw new ApiError(404, `Dokploy ya no tiene este ${ENGINE_LABELS[database.engine]}.`);
     if (!service.databaseUser || !service.databasePassword) {
-      throw new ApiError(400, "Dokploy no expone las credenciales de este Postgres; escríbelas a mano.");
+      throw new ApiError(
+        400,
+        `Dokploy no expone las credenciales de este ${ENGINE_LABELS[database.engine]}; escríbelas a mano.`,
+      );
     }
     user = service.databaseUser;
     password = service.databasePassword;
@@ -236,7 +320,12 @@ export async function setDatabaseAdminAs(
     if (!user || !password) throw new ApiError(400, "Escribe el usuario y la contraseña de admin.");
   }
   const check = await guarded(() =>
-    checkAdmin(deps.pg, { ...connectAddress(database), user, password, database: database.databaseName }),
+    engineOps(deps, database.engine).check({
+      ...connectAddress(database),
+      user,
+      password,
+      database: database.databaseName,
+    }),
   );
   await deps.store.setDatabaseAdmin(database.id, {
     user,
@@ -267,7 +356,9 @@ export async function browseDatabaseAs(deps: DatabaseDeps, p: Principal, databas
   requireAdmin(p, "ver los schemas de bases de datos");
   const keyring = requireKeyring(deps.keyring);
   const database = await databaseOr404(deps.store, databaseId);
-  return guarded(async () => listDatabaseObjects(deps.pg, await adminConnection(deps.store, keyring, database)));
+  return guarded(async () =>
+    engineOps(deps, database.engine).browse(await adminConnection(deps.store, keyring, database)),
+  );
 }
 
 // --- managed roles ---
@@ -292,13 +383,22 @@ export interface RoleSecretResult {
   warnings: string[];
 }
 
-function parseGrants(raw: NewRoleInput["grants"]): DatabaseGrant[] {
+/** In MongoDB an access is a database (no schema): the level is a role on that database. */
+function parseGrants(raw: NewRoleInput["grants"], engine: DatabaseEngine): DatabaseGrant[] {
   const seen = new Set<string>();
   const grants: DatabaseGrant[] = [];
   for (const g of raw) {
-    const database = g.database.trim();
     const level = g.level as AccessLevel;
     if (!ACCESS_LEVELS.includes(level)) throw new ApiError(400, `Nivel de acceso inválido: ${g.level}.`);
+    if (engine === "mongo") {
+      if (g.schema.trim()) throw new ApiError(400, "En MongoDB un acceso es una base, sin schema.");
+      const database = validateMongoDatabase(g.database);
+      if (seen.has(database)) throw new ApiError(400, `${database} aparece dos veces.`);
+      seen.add(database);
+      grants.push({ database, schema: "", level });
+      continue;
+    }
+    const database = g.database.trim();
     const schema = level === "owner" ? validateNewSchemaName(g.schema) : g.schema.trim();
     if (!database || !schema) throw new ApiError(400, "Cada acceso necesita una base y un schema.");
     const key = `${database}\u0000${schema}`;
@@ -306,7 +406,7 @@ function parseGrants(raw: NewRoleInput["grants"]): DatabaseGrant[] {
     seen.add(key);
     grants.push({ database, schema, level });
   }
-  if (grants.length === 0) throw new ApiError(400, "Elige al menos una base y schema para la credencial.");
+  if (grants.length === 0) throw new ApiError(400, "Elige al menos un acceso para la credencial.");
   return grants;
 }
 
@@ -318,8 +418,13 @@ async function scopeTarget(store: Store, scopeId: string): Promise<{ scope: Scop
 }
 
 /** The DSN an app uses: the project's internal address, the role and the first database it was granted. */
-const dsnFor = (database: DatabaseProject, role: DatabaseRole, password: string) =>
-  buildDsn({
+const dsnFor = (
+  deps: Pick<DatabaseDeps, "pg" | "mongo">,
+  database: DatabaseProject,
+  role: DatabaseRole,
+  password: string,
+) =>
+  engineOps(deps, database.engine).dsn({
     user: role.roleName,
     password,
     host: database.host,
@@ -357,8 +462,8 @@ export async function createDatabaseRoleAs(
   const keyring = requireKeyring(deps.keyring);
   const database = await databaseOr404(deps.store, databaseId);
   const roleName = await guarded(async () => validateRoleName(input.roleName, database.adminUser));
-  const grants = await guarded(async () => parseGrants(input.grants));
-  const variable = input.envVariable?.trim() || DEFAULT_DSN_VARIABLE;
+  const grants = await guarded(async () => parseGrants(input.grants, database.engine));
+  const variable = input.envVariable?.trim() || defaultDsnVariable(database.engine);
   if (!ENV_VARIABLE.test(variable)) throw new ApiError(400, `Nombre de variable inválido: ${variable}.`);
   const target = input.scopeId ? await scopeTarget(deps.store, input.scopeId) : undefined;
   if ((await deps.store.listDatabaseRoles(database.id)).some((r) => r.roleName === roleName)) {
@@ -367,7 +472,9 @@ export async function createDatabaseRoleAs(
 
   const admin = await guarded(() => adminConnection(deps.store, keyring, database));
   const password = generatePassword();
-  const { warnings } = await guarded(() => createRole(deps.pg, admin, { role: roleName, password, grants }));
+  const { warnings } = await guarded(() =>
+    engineOps(deps, database.engine).create(admin, { role: roleName, password, grants }),
+  );
   const id = randomUUID();
   const role = await deps.store.createDatabaseRole(
     {
@@ -382,7 +489,7 @@ export async function createDatabaseRoleAs(
     },
     now,
   );
-  const dsn = dsnFor(database, role, password);
+  const dsn = dsnFor(deps, database, role, password);
   const env = target ? await writeDsn(deps.dokploy, target, variable, dsn) : {};
   await record(
     deps,
@@ -411,11 +518,11 @@ export async function rotateDatabaseRoleAs(
   const role = await roleOr404(deps.store, database, roleId);
   const admin = await guarded(() => adminConnection(deps.store, keyring, database));
   const password = generatePassword();
-  await guarded(() => setRolePassword(deps.pg, admin, role.roleName, password));
+  await guarded(() => engineOps(deps, database.engine).setPassword(admin, role.roleName, password));
   await deps.store.setDatabaseRoleSecret(role.id, keyring.encrypt(password, roleContext(role.id)), now);
   const target =
     role.scopeId && role.envVariable ? await scopeTarget(deps.store, role.scopeId).catch(() => undefined) : undefined;
-  const dsn = dsnFor(database, role, password);
+  const dsn = dsnFor(deps, database, role, password);
   const env = target && role.envVariable ? await writeDsn(deps.dokploy, target, role.envVariable, dsn) : {};
   await record(
     deps,
@@ -444,7 +551,7 @@ export async function revokeDatabaseRoleAs(
   const role = await roleOr404(deps.store, database, roleId);
   const admin = await guarded(() => adminConnection(deps.store, keyring, database));
   const databases = [...new Set(role.grants.map((g) => g.database))];
-  const result = await guarded(() => dropRole(deps.pg, admin, role.roleName, databases));
+  const result = await guarded(() => engineOps(deps, database.engine).drop(admin, role.roleName, databases));
   await deps.store.deleteDatabaseRole(role.id);
   const target = role.scopeId ? await scopeTarget(deps.store, role.scopeId).catch(() => undefined) : undefined;
   await record(

@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { getContext } from "@/lib/context";
+import { ENGINE_LABELS } from "@/lib/dokploy";
 import { SECRETS_KEY_MISSING } from "@/lib/secrets";
 import { LinkDatabaseForm } from "../databases/components";
 import { IconApps, IconDatabase, IconKey, IconLock, IconRepo, IconServer } from "../icons";
@@ -93,8 +94,8 @@ export default async function AppsPage() {
           <div>
             <h2>Bases de datos</h2>
             <p>
-              Postgres de Dokploy cuyos roles gestiona keel: crea credenciales con acceso por schema, las escribe en el
-              env de un scope sin mostrarlas, las rota y las revoca.
+              Postgres y MongoDB de Dokploy cuyos usuarios gestiona keel: crea credenciales con acceso por schema (o por
+              base, en MongoDB), las escribe en el env de un scope sin mostrarlas, las rota y las revoca.
             </p>
           </div>
         </div>
@@ -111,7 +112,7 @@ export default async function AppsPage() {
                 <div className="stack" style={{ gap: "0.25rem", minWidth: 0 }}>
                   <h2 className="card-title">{database.name}</h2>
                   <span className="muted small" style={{ overflowWrap: "anywhere" }}>
-                    Postgres · {database.host}
+                    {ENGINE_LABELS[database.engine]} · {database.host}
                   </span>
                 </div>
                 <span className="tile-icon">
@@ -138,7 +139,7 @@ export default async function AppsPage() {
               <div className="card-header">
                 <div>
                   <h2 className="card-title">Vincular base de datos</h2>
-                  <p className="card-description">Un servicio Postgres de Dokploy, por su URL o id.</p>
+                  <p className="card-description">Un Postgres o MongoDB de Dokploy, por su URL o id.</p>
                 </div>
               </div>
               <div className="card-content">

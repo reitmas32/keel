@@ -29,6 +29,7 @@ export default defineConfig({
             "src/lib/dokploy.test.ts",
             "src/lib/secrets.test.ts",
             "src/lib/pg-admin.test.ts",
+            "src/lib/mongo-admin.test.ts",
           ],
           setupFiles,
           env: { KEEL_TEST_DB: "postgres" },

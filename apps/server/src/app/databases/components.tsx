@@ -16,6 +16,22 @@ import {
 
 type Level = "read" | "readwrite" | "owner";
 
+type Engine = "postgres" | "mongo";
+
+const MONGO_LEVELS: { value: Level; label: string; hint: string }[] = [
+  { value: "read", label: "Solo lectura", hint: "Rol read en la base." },
+  {
+    value: "readwrite",
+    label: "Lectura y escritura",
+    hint: "Rol readWrite: lee, escribe y crea colecciones e índices.",
+  },
+  {
+    value: "owner",
+    label: "Dueño de la base",
+    hint: "Rol dbOwner. La base puede ser nueva: MongoDB la crea con la primera escritura.",
+  },
+];
+
 const LEVELS: { value: Level; label: string; hint: string }[] = [
   { value: "read", label: "Solo lectura", hint: "SELECT en sus tablas, también las que se creen después." },
   {
@@ -93,14 +109,14 @@ export function LinkDatabaseForm() {
       <form action={action} className="form-stack">
         <div className="field">
           <label className="label" htmlFor="db-dokploy">
-            URL o id del Postgres en Dokploy
+            URL o id del Postgres o MongoDB en Dokploy
           </label>
           <input
             id="db-dokploy"
             className="input"
             name="dokploy"
             required
-            placeholder="https://dokploy…/services/postgres/…"
+            placeholder="https://dokploy…/services/postgres/… o …/services/mongo/…"
           />
         </div>
         <div className="field">
@@ -115,7 +131,7 @@ export function LinkDatabaseForm() {
             <p className="hint">
               keel se conecta por la red interna de Dokploy, que solo alcanza bases del mismo servidor. Si la base está
               en otro (p.ej. keel en OPS y la base en DEV 1), pon una dirección que keel sí alcance: su IP de Tailscale
-              y el puerto publicado del Postgres.
+              y el puerto publicado de la base.
             </p>
             <div className="field">
               <label className="label" htmlFor="db-connect-host">
@@ -242,8 +258,8 @@ export function AdminCredentialsForm({
       </div>
       {source === "dokploy" ? (
         <p className="hint">
-          keel lee el usuario y la contraseña con que Dokploy creó el Postgres (su superusuario), prueba la conexión y
-          los guarda cifrados.
+          keel lee el usuario y la contraseña con que Dokploy creó la base (su superusuario), prueba la conexión y los
+          guarda cifrados.
         </p>
       ) : (
         <div className="form-grid">
@@ -297,11 +313,13 @@ export interface ScopeOption {
  */
 export function NewRoleForm({
   databaseId,
+  engine,
   objects,
   scopes,
   defaultDatabase,
 }: {
   databaseId: string;
+  engine: Engine;
   objects: { database: string; schemas: string[] }[];
   scopes: ScopeOption[];
   defaultDatabase: string;
@@ -310,6 +328,9 @@ export function NewRoleForm({
     createRoleAction.bind(null, databaseId),
     {},
   );
+  const mongo = engine === "mongo";
+  const levels = mongo ? MONGO_LEVELS : LEVELS;
+  const variable = mongo ? "MONGO_URL" : "POSTGRES_DSN";
   const firstDb = objects.find((o) => o.database === defaultDatabase)?.database ?? objects[0]?.database ?? "";
   const nextKey = useRef(1);
   const [roleName, setRoleName] = useState("");
@@ -327,12 +348,17 @@ export function NewRoleForm({
   const update = (key: number, change: Partial<GrantRow>) =>
     setRows((current) => current.map((r) => (r.key === key ? { ...r, ...change } : r)));
   const schemasOf = (database: string) => objects.find((o) => o.database === database)?.schemas ?? [];
-  const grants = rows.map(({ database, schema, level }) => ({
-    database,
-    // An owner row without a name gets the role's name, the usual convention.
-    schema: level === "owner" ? schema || roleName : schema,
-    level,
-  }));
+  // In MongoDB a row is a database (an owner's may be new, by default named after the role) and there is no schema.
+  const grants = rows.map(({ database, schema, level }) =>
+    mongo
+      ? { database: level === "owner" ? schema || roleName : database, schema: "", level }
+      : {
+          database,
+          // An owner row without a name gets the role's name, the usual convention.
+          schema: level === "owner" ? schema || roleName : schema,
+          level,
+        },
+  );
 
   return (
     <>
@@ -360,26 +386,30 @@ export function NewRoleForm({
         <fieldset className="form-stack">
           <legend className="label">Acceso</legend>
           {rows.map((row) => {
-            const level = LEVELS.find((l) => l.value === row.level);
+            const level = levels.find((l) => l.value === row.level);
+            // MongoDB: an owner row names a (new) database instead of picking one.
+            const pickDatabase = !(mongo && row.level === "owner");
             return (
               <div key={row.key} className="form-grid">
-                <div className="field span-3">
-                  <label className="label" htmlFor={`grant-db-${row.key}`}>
-                    Base
-                  </label>
-                  <select
-                    id={`grant-db-${row.key}`}
-                    className="input"
-                    value={row.database}
-                    onChange={(e) => update(row.key, { database: e.target.value, schema: "" })}
-                  >
-                    {objects.map((o) => (
-                      <option key={o.database} value={o.database}>
-                        {o.database}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                {pickDatabase && (
+                  <div className={`field ${mongo ? "span-7" : "span-3"}`}>
+                    <label className="label" htmlFor={`grant-db-${row.key}`}>
+                      Base
+                    </label>
+                    <select
+                      id={`grant-db-${row.key}`}
+                      className="input"
+                      value={row.database}
+                      onChange={(e) => update(row.key, { database: e.target.value, schema: "" })}
+                    >
+                      {objects.map((o) => (
+                        <option key={o.database} value={o.database}>
+                          {o.database}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
                 <div className="field span-4">
                   <label className="label" htmlFor={`grant-level-${row.key}`}>
                     Nivel
@@ -390,7 +420,7 @@ export function NewRoleForm({
                     value={row.level}
                     onChange={(e) => update(row.key, { level: e.target.value as Level, schema: "" })}
                   >
-                    {LEVELS.map((l) => (
+                    {levels.map((l) => (
                       <option key={l.value} value={l.value}>
                         {l.label}
                       </option>
@@ -398,36 +428,38 @@ export function NewRoleForm({
                   </select>
                   <span className="field-hint">{level?.hint}</span>
                 </div>
-                <div className="field span-4">
-                  <label className="label" htmlFor={`grant-schema-${row.key}`}>
-                    {row.level === "owner" ? "Schema nuevo" : "Schema"}
-                  </label>
-                  {row.level === "owner" ? (
-                    <input
-                      id={`grant-schema-${row.key}`}
-                      className="input"
-                      pattern="[a-z_][a-z0-9_]*"
-                      value={row.schema}
-                      onChange={(e) => update(row.key, { schema: e.target.value })}
-                      placeholder={roleName || "webhooks"}
-                    />
-                  ) : (
-                    <select
-                      id={`grant-schema-${row.key}`}
-                      className="input"
-                      required
-                      value={row.schema}
-                      onChange={(e) => update(row.key, { schema: e.target.value })}
-                    >
-                      <option value="">Elige…</option>
-                      {schemasOf(row.database).map((s) => (
-                        <option key={s} value={s}>
-                          {s}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                </div>
+                {(!mongo || row.level === "owner") && (
+                  <div className={`field ${mongo ? "span-7" : "span-4"}`}>
+                    <label className="label" htmlFor={`grant-schema-${row.key}`}>
+                      {mongo ? "Base (nueva o existente)" : row.level === "owner" ? "Schema nuevo" : "Schema"}
+                    </label>
+                    {row.level === "owner" ? (
+                      <input
+                        id={`grant-schema-${row.key}`}
+                        className="input"
+                        pattern={mongo ? undefined : "[a-z_][a-z0-9_]*"}
+                        value={row.schema}
+                        onChange={(e) => update(row.key, { schema: e.target.value })}
+                        placeholder={roleName || "webhooks"}
+                      />
+                    ) : (
+                      <select
+                        id={`grant-schema-${row.key}`}
+                        className="input"
+                        required
+                        value={row.schema}
+                        onChange={(e) => update(row.key, { schema: e.target.value })}
+                      >
+                        <option value="">Elige…</option>
+                        {schemasOf(row.database).map((s) => (
+                          <option key={s} value={s}>
+                            {s}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                )}
                 <div className="field span-1">
                   <span className="label">&nbsp;</span>
                   <button
@@ -455,7 +487,7 @@ export function NewRoleForm({
               }
             >
               <IconPlus />
-              Otro schema
+              {mongo ? "Otra base" : "Otro schema"}
             </button>
           </div>
         </fieldset>
@@ -502,7 +534,7 @@ export function NewRoleForm({
                 <span className="field-hint">
                   keel escribe la variable en el Environment del servicio en Dokploy sin mostrar el valor. En un
                   Compose, la variable debe llegar al contenedor (<code>env_file</code> o{" "}
-                  <code>${"{POSTGRES_DSN}"}</code>).
+                  <code>${`{${variable}}`}</code>).
                 </span>
               </div>
               <div className="field span-5">
@@ -514,7 +546,7 @@ export function NewRoleForm({
                   className="input"
                   name="envVariable"
                   pattern="[A-Za-z_][A-Za-z0-9_]*"
-                  placeholder="POSTGRES_DSN"
+                  placeholder={variable}
                 />
               </div>
             </div>
@@ -543,12 +575,14 @@ export function NewRoleForm({
 export const ROLE_RESULT_SLOT = "role-result-slot";
 
 export function ManagedRoleRow({
+  engine,
   databaseId,
   roleId,
   roleName,
   writesTo,
   children,
 }: {
+  engine: Engine;
   databaseId: string;
   roleId: string;
   roleName: string;
@@ -597,7 +631,11 @@ export function ManagedRoleRow({
                 size="sm"
                 disabled={revoking}
                 title={`¿Revocar ${roleName}?`}
-                message="keel le quita todos los permisos y borra el rol en Postgres (REVOKE + DROP ROLE). Lo que el rol era dueño (sus schemas y datos) pasa al admin; no se borra. El DSN que quede en un env deja de funcionar."
+                message={
+                  engine === "mongo"
+                    ? "keel borra el usuario en MongoDB (dropUser). Sus bases y datos se quedan. El DSN que quede en un env deja de funcionar."
+                    : "keel le quita todos los permisos y borra el rol en Postgres (REVOKE + DROP ROLE). Lo que el rol era dueño (sus schemas y datos) pasa al admin; no se borra. El DSN que quede en un env deja de funcionar."
+                }
                 confirmLabel="Revocar"
               >
                 <IconTrash />

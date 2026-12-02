@@ -28,10 +28,11 @@ export interface DokployClient {
   /** Every application and compose of every project and environment. Throws DokployError when Dokploy fails. */
   listServices(): Promise<DokployServiceInfo[]>;
   /**
-   * A Postgres service (`postgres.one`), or undefined when Dokploy says it doesn't exist. Its credentials are only
-   * returned for keel to encrypt; they never reach a log or the browser. Throws DokployError when Dokploy fails.
+   * A Postgres (`postgres.one`) or MongoDB (`mongo.one`) service, or undefined when Dokploy says it doesn't exist. Its
+   * credentials are only returned for keel to encrypt; they never reach a log or the browser. Throws DokployError
+   * when Dokploy fails.
    */
-  findPostgres(id: string): Promise<DokployPostgresInfo | undefined>;
+  findDatabase(engine: DatabaseEngine, id: string): Promise<DokployDatabaseInfo | undefined>;
   /**
    * Sets `name=value` in the Environment of an application or compose, adding the line when it is missing, without
    * redeploying. Returns whether the variable was added or replaced.
@@ -39,18 +40,27 @@ export interface DokployClient {
   setServiceEnv(target: { kind: ScopeKind; id: string }, name: string, value: string): Promise<"added" | "updated">;
 }
 
-/** A Postgres service of Dokploy, as a database project needs it. */
-export interface DokployPostgresInfo {
+/** The database services keel manages credentials for. */
+export const DATABASE_ENGINES = ["postgres", "mongo"] as const;
+export type DatabaseEngine = (typeof DATABASE_ENGINES)[number];
+export const ENGINE_LABELS: Record<DatabaseEngine, string> = { postgres: "Postgres", mongo: "MongoDB" };
+/** The port each engine listens on inside Dokploy's network. */
+const ENGINE_PORTS: Record<DatabaseEngine, number> = { postgres: 5432, mongo: 27017 };
+
+/** A Postgres or MongoDB service of Dokploy, as a database project needs it. */
+export interface DokployDatabaseInfo {
   id: string;
+  engine: DatabaseEngine;
   name: string;
   /** The service's name on Dokploy's network: the host other services reach it at. */
   appName: string;
-  /** The port inside Dokploy's network (Postgres' own, 5432). */
+  /** The port inside Dokploy's network (5432 for Postgres, 27017 for MongoDB). */
   internalPort: number;
   /** The port published on the server, if any. */
   externalPort: number | null;
+  /** The database Dokploy created (Postgres), or `admin`, where MongoDB keeps its users. */
   databaseName: string;
-  /** The superuser Dokploy created it with (POSTGRES_USER / POSTGRES_PASSWORD), when Dokploy exposes them. */
+  /** The superuser Dokploy created it with (POSTGRES_USER / MONGO_INITDB_ROOT_USERNAME…), when Dokploy exposes them. */
   databaseUser: string | null;
   databasePassword: string | null;
   project: string;
@@ -90,12 +100,16 @@ export const DEFAULT_TAG_VARIABLE = "DOCKER_TAG";
  * Extracts the service id from a Dokploy dashboard URL, e.g.
  * `https://dokploy.example.com/dashboard/project/<p>/environment/<e>/services/application/<id>`.
  */
-/** The id of a Dokploy Postgres service, from its dashboard URL (`…/services/postgres/<id>`) or the id itself. */
-export function parseDokployPostgres(input: string): string | undefined {
+/**
+ * A Dokploy database service from its dashboard URL (`…/services/postgres/<id>`, `…/services/mongo/<id>`), or a bare
+ * id, whose engine is then unknown (null).
+ */
+export function parseDokployDatabase(input: string): { engine: DatabaseEngine | null; id: string } | undefined {
   const value = input.trim();
-  if (/^[A-Za-z0-9_-]{4,}$/.test(value)) return value;
+  if (/^[A-Za-z0-9_-]{4,}$/.test(value)) return { engine: null, id: value };
   try {
-    return new URL(value).pathname.match(/\/services\/postgres\/([A-Za-z0-9_-]+)\/?$/)?.[1];
+    const match = new URL(value).pathname.match(/\/services\/(postgres|mongo)\/([A-Za-z0-9_-]+)\/?$/);
+    return match ? { engine: match[1] as DatabaseEngine, id: match[2] as string } : undefined;
   } catch {
     return undefined;
   }
@@ -129,7 +143,7 @@ export function parseDokployServiceUrl(url: string): { kind: ScopeKind; id: stri
  */
 export function dokployDashboardUrl(
   baseUrl: string,
-  service: { kind: ScopeKind | "postgres"; id: string; projectId?: string | null; environmentId?: string | null },
+  service: { kind: ScopeKind | DatabaseEngine; id: string; projectId?: string | null; environmentId?: string | null },
 ): string {
   const base = `${baseUrl.replace(/\/+$/, "")}/dashboard`;
   const project = service.projectId ? `/project/${service.projectId}` : "";
@@ -175,9 +189,8 @@ interface DokployApplicationEnv {
   buildSecrets?: string | null;
 }
 
-/** What `postgres.one` returns that keel reads. */
-interface DokployPostgresRecord extends DokployServiceRecord {
-  postgresId?: string;
+/** What `postgres.one` and `mongo.one` return that keel reads. */
+interface DokployDatabaseRecord extends DokployServiceRecord {
   databaseName?: string;
   databaseUser?: string | null;
   databasePassword?: string | null;
@@ -360,10 +373,10 @@ export class HttpDokployClient implements DokployClient {
     return services;
   }
 
-  async findPostgres(id: string): Promise<DokployPostgresInfo | undefined> {
-    let record: DokployPostgresRecord;
+  async findDatabase(engine: DatabaseEngine, id: string): Promise<DokployDatabaseInfo | undefined> {
+    let record: DokployDatabaseRecord;
     try {
-      record = await this.get<DokployPostgresRecord>("postgres.one", { postgresId: id });
+      record = await this.get<DokployDatabaseRecord>(`${engine}.one`, { [`${engine}Id`]: id });
     } catch (error) {
       if (error instanceof DokployError && error.status === 404) return undefined;
       throw error;
@@ -374,17 +387,18 @@ export class HttpDokployClient implements DokployClient {
     const environmentId = record.environmentId ?? environment?.environmentId ?? null;
     return {
       id,
+      engine,
       name: record.name ?? id,
       appName: record.appName,
-      internalPort: 5432,
+      internalPort: ENGINE_PORTS[engine],
       externalPort: record.externalPort ?? null,
-      databaseName: record.databaseName || "postgres",
+      databaseName: engine === "mongo" ? "admin" : record.databaseName || "postgres",
       databaseUser: record.databaseUser || null,
       databasePassword: record.databasePassword || null,
       project: environment?.project?.name ?? record.project?.name ?? "",
       environment: environment?.name ?? null,
       serverId: record.serverId ?? null,
-      dashboardUrl: dokployDashboardUrl(this.baseUrl, { kind: "postgres", id, projectId, environmentId }),
+      dashboardUrl: dokployDashboardUrl(this.baseUrl, { kind: engine, id, projectId, environmentId }),
     };
   }
 

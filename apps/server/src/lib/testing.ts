@@ -5,10 +5,11 @@ import type { AppContext } from "./context";
 import type { Db } from "./db";
 import { openSqliteDb } from "./db-sqlite";
 import {
+  type DatabaseEngine,
   type DokployClient,
+  type DokployDatabaseInfo,
   type DokployDeploymentStatus,
   DokployError,
-  type DokployPostgresInfo,
   type DokployServiceInfo,
   type DokployTarget,
 } from "./dokploy";
@@ -112,10 +113,11 @@ export class FakeDokploy implements DokployClient {
     return this.services;
   }
 
-  /** What `findPostgres` sees. Its credentials are test values. */
-  postgres: DokployPostgresInfo[] = [
+  /** What `findDatabase` sees. Their credentials are test values. */
+  databases: DokployDatabaseInfo[] = [
     {
       id: "pg789",
+      engine: "postgres",
       name: "konectus-db",
       appName: "dev-konectus-db-a1",
       internalPort: 5432,
@@ -128,11 +130,31 @@ export class FakeDokploy implements DokployClient {
       serverId: null,
       dashboardUrl: "https://dokploy.example.com/dashboard/project/p1/environment/e1/services/postgres/pg789",
     },
+    {
+      id: "mg456",
+      engine: "mongo",
+      name: "konectus-mongo",
+      appName: "dev-konectus-mongo-b2",
+      internalPort: 27017,
+      externalPort: null,
+      databaseName: "admin",
+      databaseUser: "mongo",
+      databasePassword: "dokploy-test-mongo-password",
+      project: "DEV",
+      environment: "production",
+      serverId: null,
+      dashboardUrl: "https://dokploy.example.com/dashboard/project/p1/environment/e1/services/mongo/mg456",
+    },
   ];
 
-  async findPostgres(id: string) {
+  /** The Postgres services only (the default of the database tests). */
+  get postgres() {
+    return this.databases.filter((d) => d.engine === "postgres");
+  }
+
+  async findDatabase(engine: DatabaseEngine, id: string) {
     if (this.servicesError) throw new DokployError(this.servicesError);
-    return this.postgres.find((p) => p.id === id);
+    return this.databases.find((d) => d.engine === engine && d.id === id);
   }
 
   /** Every env write: the service, the variable and its value. `envError` makes it fail. */

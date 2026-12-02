@@ -35,8 +35,8 @@ export interface DatabaseFormState {
 const field = (form: FormData, name: string) => String(form.get(name) ?? "").trim();
 
 const deps = async (): Promise<DatabaseDeps & { now: () => Date }> => {
-  const { store, dokploy, keyring, pg, now } = await getContext();
-  return { store, dokploy, keyring, pg, now };
+  const { store, dokploy, keyring, pg, mongo, now } = await getContext();
+  return { store, dokploy, keyring, pg, mongo, now };
 };
 
 /** Like the apps' `attempt`: expected errors (403, 409, an unreachable Postgres…) become form state. */

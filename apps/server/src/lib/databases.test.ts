@@ -18,6 +18,7 @@ import {
 import { ApiError } from "./errors";
 import { Keyring } from "./secrets";
 import { addMember, createTestContext } from "./testing";
+import { openTestMongoServer, type TestMongoServer } from "./testing-mongo";
 import { openTestPostgresServer, type TestPostgresServer } from "./testing-pg-admin";
 
 const statusOf = async (fn: () => Promise<unknown>) => {
@@ -34,11 +35,13 @@ const KEY = `k1:${randomBytes(32).toString("base64")}`;
 const DOKPLOY_URL = "https://dokploy.example.com/dashboard/project/p1/environment/e1/services/postgres/pg789";
 
 let server: TestPostgresServer;
+let mongo: TestMongoServer;
 const suffix = randomBytes(4).toString("hex");
 const SCHEMA = `shared_${suffix}`;
 
 beforeAll(async () => {
   server = await openTestPostgresServer();
+  mongo = await openTestMongoServer();
   await server.query(`CREATE SCHEMA ${SCHEMA}`);
   await server.query(`CREATE TABLE ${SCHEMA}.payments (id int)`);
 });
@@ -58,7 +61,14 @@ async function setup({ keyring = Keyring.fromEnv(KEY) }: { keyring?: Keyring | n
   for (const p of t.dokploy.postgres) p.databaseName = server.admin.database;
   server.failWith = undefined;
   server.requested.length = 0;
-  const deps: DatabaseDeps = { store: t.store, dokploy: t.dokploy, keyring, pg: server.connector };
+  mongo.failWith = undefined;
+  const deps: DatabaseDeps = {
+    store: t.store,
+    dokploy: t.dokploy,
+    keyring,
+    pg: server.connector,
+    mongo: mongo.connector,
+  };
   const as = async (role: Role): Promise<Principal> =>
     memberPrincipal(t.store, await addMember(t.store, t.clock.now(), { name: role, role }));
   return { ...t, deps, as, admin: await as("admin") };
@@ -326,5 +336,102 @@ describe("database projects", () => {
     // Without it, it says which key is missing.
     const lost = { ...t.deps, keyring: Keyring.fromEnv(KEY) };
     await expect(browseDatabaseAs(lost, t.admin, database.id)).rejects.toThrow(/llave k2/);
+  });
+});
+
+const MONGO_URL = "https://dokploy.example.com/dashboard/project/p1/environment/e1/services/mongo/mg456";
+
+describe("MongoDB database projects", () => {
+  it("link a Dokploy MongoDB by URL or bare id, and check its admin", async () => {
+    const t = await setup();
+    const now = t.clock.now();
+    // A bare id finds the service in either engine.
+    const database = await linkDatabaseAs(t.deps, t.admin, { dokploy: "mg456" }, now);
+    expect(database).toMatchObject({
+      engine: "mongo",
+      host: "dev-konectus-mongo-b2",
+      port: 27017,
+      databaseName: "admin",
+    });
+    await unlinkDatabaseAs(t.deps, t.admin, database.id, now);
+    const linked = await linkDatabaseAs(t.deps, t.admin, { dokploy: MONGO_URL }, now);
+    expect(linked.engine).toBe("mongo");
+    expect(await statusOf(() => linkDatabaseAs(t.deps, t.admin, { dokploy: "nope1234" }, now))).toBe(404);
+
+    // The Dokploy credentials of the fake are the test server's root.
+    for (const d of t.dokploy.databases) {
+      if (d.engine === "mongo")
+        Object.assign(d, { databaseUser: mongo.admin.user, databasePassword: mongo.admin.password });
+    }
+    const check = await setDatabaseAdminAs(t.deps, t.admin, linked.id, { source: "dokploy" }, now);
+    expect(check).toMatchObject({ user: mongo.admin.user, superuser: true });
+    expect(mongo.requested.at(-1)).toMatchObject({ host: "dev-konectus-mongo-b2", port: 27017, database: "admin" });
+
+    mongo.failWith = Object.assign(new Error("connect ECONNREFUSED"), { name: "MongoServerSelectionError" });
+    expect(await statusOf(() => setDatabaseAdminAs(t.deps, t.admin, linked.id, { source: "dokploy" }, now))).toBe(502);
+  });
+
+  it("creates a user with roles on databases, writes its DSN, rotates and drops it", async () => {
+    const t = await setup();
+    const now = t.clock.now();
+    for (const d of t.dokploy.databases) {
+      if (d.engine === "mongo")
+        Object.assign(d, { databaseUser: mongo.admin.user, databasePassword: mongo.admin.password });
+    }
+    const database = await linkDatabaseAs(t.deps, t.admin, { dokploy: MONGO_URL }, now);
+    await setDatabaseAdminAs(t.deps, t.admin, database.id, { source: "dokploy" }, now);
+    const events = `events_${suffix}`;
+    await mongo.createDatabase(events);
+    expect((await browseDatabaseAs(t.deps, t.admin, database.id)).map((d) => d.database)).toContain(events);
+
+    const user = `hooks_${suffix}`;
+    const reject = (grants: { database: string; schema: string; level: string }[]) =>
+      statusOf(() => createDatabaseRoleAs(t.deps, t.admin, database.id, { roleName: user, grants }, now));
+    expect(await reject([{ database: events, schema: "public", level: "read" }])).toBe(400);
+    expect(await reject([{ database: "admin", schema: "", level: "read" }])).toBe(400);
+
+    const created = await createDatabaseRoleAs(
+      t.deps,
+      t.admin,
+      database.id,
+      {
+        roleName: user,
+        grants: [
+          { database: events, schema: "", level: "readwrite" },
+          { database: `hooks_${suffix}`, schema: "", level: "owner" },
+        ],
+        scopeId: t.scope.id,
+        envVariable: "MONGO_URL",
+      },
+      now,
+    );
+    expect(created.written).toBe("konectus-io/app · api-prod → MONGO_URL (nueva)");
+    const dsn = new URL(t.dokploy.envWrites[0]?.value as string);
+    expect(dsn.protocol).toBe("mongodb:");
+    expect(dsn.host).toBe("dev-konectus-mongo-b2:27017");
+    expect(dsn.pathname).toBe(`/${events}`);
+    expect(dsn.searchParams.get("authSource")).toBe("admin");
+    const password = decodeURIComponent(dsn.password);
+    const found = (await mongo.users()).find((u) => u.user === user);
+    expect(found?.roles).toEqual(
+      expect.arrayContaining([
+        { role: "readWrite", db: events },
+        { role: "dbOwner", db: `hooks_${suffix}` },
+      ]),
+    );
+    expect(await mongo.canSignIn(user, password)).toBe(true);
+    expect(await storedText(t)).not.toContain(password);
+
+    const [managed] = await t.store.listDatabaseRoles(database.id);
+    await rotateDatabaseRoleAs(t.deps, t.admin, database.id, managed?.id as string, now);
+    const rotated = decodeURIComponent(new URL(t.dokploy.envWrites[1]?.value as string).password);
+    expect(await mongo.canSignIn(user, password)).toBe(false);
+    expect(await mongo.canSignIn(user, rotated)).toBe(true);
+
+    expect(await revokeDatabaseRoleAs(t.deps, t.admin, database.id, managed?.id as string, now)).toEqual({
+      existed: true,
+    });
+    expect((await mongo.users()).some((u) => u.user === user)).toBe(false);
+    expect(JSON.stringify(await t.store.listAudit())).not.toContain(rotated);
   });
 });

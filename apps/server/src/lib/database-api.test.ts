@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { databaseHandlers as h } from "./database-api";
 import { Keyring } from "./secrets";
 import { apiRequest, createTestContext, memberToken } from "./testing";
+import { openTestMongoServer } from "./testing-mongo";
 import { openTestPostgresServer, type TestPostgresServer } from "./testing-pg-admin";
 
 // The routes `keel db` uses: /api/databases and below.
@@ -34,7 +35,11 @@ async function setup({ keyring = true } = {}) {
   const t = await createTestContext();
   for (const p of t.dokploy.postgres) p.databaseName = server.admin.database;
   server.failWith = undefined;
-  Object.assign(t.ctx, { keyring: keyring ? Keyring.fromEnv(KEY) : null, pg: server.connector });
+  Object.assign(t.ctx, {
+    keyring: keyring ? Keyring.fromEnv(KEY) : null,
+    pg: server.connector,
+    mongo: (await openTestMongoServer()).connector,
+  });
   const as = async (role: Role) => (await memberToken(t.store, t.clock.now(), { name: role, role })).headers;
   return { ...t, as, admin: await as("admin") };
 }

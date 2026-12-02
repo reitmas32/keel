@@ -13,8 +13,12 @@ import {
   type VersionCiStatus,
 } from "@keel/shared";
 import type { Db, Row, SqlValue } from "./db";
+import type { DatabaseEngine } from "./dokploy";
 import type { FreezeWindow } from "./freeze";
 import type { DatabaseGrant } from "./pg-admin";
+
+export type { DatabaseEngine };
+
 import { BOOTSTRAP_ADMIN } from "./postgres-schema.mjs";
 
 export interface App {
@@ -187,6 +191,7 @@ export interface DatabaseProject {
   name: string;
   dokployUrl: string;
   dokployId: string;
+  engine: DatabaseEngine;
   /** The service's address inside Dokploy's network: what the DSNs keel writes point at. */
   host: string;
   port: number;
@@ -221,6 +226,7 @@ const toDatabase = (r: Row): DatabaseProject => ({
   name: r.name as string,
   dokployUrl: r.dokploy_url as string,
   dokployId: r.dokploy_id as string,
+  engine: ((r.engine as string | null) ?? "postgres") as DatabaseEngine,
   host: r.host as string,
   port: Number(r.port),
   databaseName: r.database_name as string,
@@ -252,7 +258,7 @@ const toDatabaseRole = (r: Row): DatabaseRole => ({
   rotatedAt: (r.rotated_at as string | null) ?? null,
 });
 
-const DATABASE_COLUMNS = `id, name, dokploy_url, dokploy_id, host, port, database_name, connect_host, connect_port,
+const DATABASE_COLUMNS = `id, name, dokploy_url, dokploy_id, engine, host, port, database_name, connect_host, connect_port,
   admin_user, admin_source, admin_checked_at, created_at`;
 const DATABASE_ROLE_COLUMNS =
   "id, database_id, role_name, grants, scope_id, env_variable, created_by, created_at, rotated_at";
@@ -955,14 +961,15 @@ export class Store {
   ): Promise<DatabaseProject> {
     const id = randomUUID();
     await this.db.run(
-      `INSERT INTO databases (id, name, dokploy_url, dokploy_id, host, port, database_name, connect_host, connect_port,
-         created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO databases (id, name, dokploy_url, dokploy_id, engine, host, port, database_name, connect_host,
+         connect_port, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         input.name,
         input.dokployUrl,
         input.dokployId,
+        input.engine,
         input.host,
         input.port,
         input.databaseName,

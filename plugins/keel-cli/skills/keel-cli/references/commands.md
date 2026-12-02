@@ -30,12 +30,12 @@ A Dokploy service is named `name`, `environment/name` or
 
 | Command | What it does |
 | --- | --- |
-| `keel login --org github.com:<org> --api-url <url> [--token <keel_pat_…>]` | Saves a keel organization, its API URL and personal token in `~/.keel/<org>/config.json` (chmod 600) and makes it active. The token is checked before saving (`unauthorized` if rejected); at a terminal it is asked without echo; `--token ""` forgets it; `KEEL_TOKEN` overrides it per command |
+| `keel login --org github.com:<org> --api-url <url> [--token <keel_pat_…>] [--ci-api-url <url>]` | Saves a keel organization, its API URL (and, with `--ci-api-url`, the one GitHub's runners use, for `keel init`) and personal token in `~/.keel/<org>/config.json` (chmod 600) and makes it active. The token is checked before saving (`unauthorized` if rejected); at a terminal it is asked without echo; `--token ""` forgets it; `KEEL_TOKEN` overrides it per command |
 | `keel use [org]` | Selects the active organization (asks when omitted, at a terminal) |
 | `keel context` (alias `remote`) `[--target …]` | Where this folder points: keel org and app (the repo); Dokploy instance and why it was chosen |
 | `keel whoami` | Who keel says you are: name, email, role, grants per app and scope (`app / scope` patterns), the token's role cap and whether the instance requires a token |
 | `keel status [--target org/instance]` | App state in one view: each scope with its current version and last deploy, the newest version and its CI, and Dokploy status |
-| `keel init [-y] [--scope ALIAS=ID\|URL]… [--tag-variable ALIAS=VAR] [--rotate-token] [--pr] [--check] [--force]` | **changes** (keel, GitHub, repo) Links the repo end to end, idempotently: creates the app in keel (admin; `-y` without a terminal), links scopes, stores the CI token as the `DEPLOY_API_TOKEN` secret through `gh` stdin (never printed), sets `KEEL_API_URL`, writes `.github/workflows/keel-release.yml` (`--force` over a customized one) and with `--pr` opens a PR from `keel/init`. `--rotate-token` replaces token and secret together. Stops before creating anything without `gh`. `--check` only audits (exit 2 if something is missing). Warns when GitHub can't reach the API |
+| `keel init [-y] [--scope ALIAS=ID\|URL]… [--tag-variable ALIAS=VAR] [--rotate-token] [--pr] [--check] [--force] [--secret NAME] [--ci-api-url URL] [--workflow] [--no-github [--show-token]]` | **changes** (keel, GitHub, repo) Links the repo end to end, idempotently: creates the app in keel (admin; `-y` without a terminal), links scopes, stores the CI token as the `DEPLOY_API_TOKEN` secret through `gh` stdin (never printed), sets `KEEL_API_URL`, writes `.github/workflows/keel-release.yml` (`--force` over a customized one) and with `--pr` opens a PR from `keel/init`. `--rotate-token` replaces token and secret together. Stops before creating anything without `gh`. `--check` only audits (exit 2 if something is missing). Warns when GitHub can't reach the API |
 | `keel skills [list]` · `keel skills add <skill>… [-g] [--agent claude,codex,copilot] [--from <path>] [--ref <ref>]` · `keel skills remove <skill>…` · `keel skills update` | **changes** (local) Agent skills from `plugins/*/skills` of reitmas32/keel into `.claude/skills` and `.agents/skills` (or `~` with `-g`). Each copy has `.keel-skill.json`; folders without it are never touched |
 | `keel doctor [--target …]` | Checks the keel API (and who the token is) and Dokploy (DNS, panel, key, version, inventory). Exits 0, 10 (network) or 2 (config/key) |
 | `keel targets` | Configured Dokploy instances, their folders, approval mode and default |
@@ -80,6 +80,30 @@ redeployed.
 org's, the local branch and its remote point to different commits, the tag
 already exists or the version is not `v`-prefixed semver; a `-d` scope the
 app does not have is refused (`error`) before the tag is created.
+
+## Database credentials (keel server)
+
+`keel db` manages the users of a Postgres or MongoDB service of Dokploy linked
+to keel. Reads need viewer; changes need a keel admin and `KEEL_SECRETS_KEY`
+on the server, and are audited (`via: api`). The CLI never connects to the
+database. `<db>` is the name keel shows or its id.
+
+| Command | What it does |
+| --- | --- |
+| `keel db list` (alias `ls`) | Linked databases: engine, internal host and port, whether admin credentials are saved, number of managed users. `enabled: false` when the server has no `KEEL_SECRETS_KEY` |
+| `keel db show <db>` | Connection (internal address, where keel connects), admin user and source, and each managed user with its accesses and the scope env holding its DSN |
+| `keel db link <dokploy url or id> [--name <n>] [--connect-host <host>] [--connect-port <port>]` | **changes** Links a Postgres (`…/services/postgres/<id>`) or MongoDB (`…/services/mongo/<id>`); a bare id is tried as both. keel reads host, port and database from Dokploy |
+| `keel db set <db> [--name …] [--connect-host …] [--connect-port …]` | **changes** Renames it or sets where keel connects (an empty value clears the override) |
+| `keel db unlink <db> [-y]` | **changes** keel forgets the database and its credentials; the users stay in the database |
+| `keel db admin <db> (--from-dokploy \| --user <u> [--password-stdin] \| --forget)` | **changes** Saves the admin credentials keel creates users with (encrypted), after checking they can (Postgres: SUPERUSER or CREATEROLE; MongoDB: root or userAdminAnyDatabase). The password is typed without echo or read from stdin, never from argv |
+| `keel db schemas <db>` | Databases, and for Postgres their schemas, as the admin sees them now |
+| `keel db create <db> [<user>] [-a <access>]… [-s <scope> [--repo owner/name] [--env VAR]]` | **changes** Creates a user with a 32-character password keel generates. Postgres access: `[base.]schema:read\|readwrite\|owner` (owner = new schema `AUTHORIZATION` the user); MongoDB: `base:read\|readwrite\|owner` (`read`, `readWrite`, `dbOwner`). With `-s` the DSN goes to that scope's env (of this folder's repo, or `--repo`) as `POSTGRES_DSN` / `MONGO_URL` or `--env`, unshown; otherwise password and DSN are printed once. Without `-a` at a terminal it asks from the live list |
+| `keel db rotate <db> <user> [-y]` | **changes** New password; rewritten in the scope env it was written to, or printed once |
+| `keel db revoke <db> <user> [-y]` | **changes** Drops the user (Postgres: `REASSIGN OWNED` to the admin, `DROP OWNED`, `DROP ROLE`; MongoDB: `dropUser`) and forgets it. The DSN left in an env stops working |
+
+`rotate`, `revoke` and `unlink` ask for confirmation; without a terminal they
+need `-y` (`missing_input`, 32). DSNs use Dokploy's internal address, which
+services on the same server reach; keel does not redeploy the scope.
 
 ## Read Dokploy (no plan, no approval)
 

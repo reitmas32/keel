@@ -1,8 +1,8 @@
 ---
 name: keel-cli
-description: Operate releases and Dokploy with the keel CLI safely — create, promote and deploy versions through the keel server after CI passes, roll back, freeze scopes, read versions, changes, deploys, status and redacted logs, and change anything else on Dokploy (env, Compose, mounts, databases, backups, start/stop) only through expiring plans a person approves one by one. Use when the user wants to deploy, ship, promote or roll back a version, freeze deploys, or see what a deploy would change; asks what runs where, whether a service is up, for logs, or why a deploy failed or waits for CI; wants to change, add or remove an env variable, edit a Compose, add a volume or mount, create a database or a scheduled backup, start, stop or redeploy something on Dokploy; prepare a repo for keel or install agent skills; or when a keel command fails with an error kind such as keel_managed, locked, unauthorized, drift or ci_failed — even if they do not name keel. Never use the Dokploy web UI, curl or another client instead.
+description: Operate releases, database credentials and Dokploy with the keel CLI safely — create, promote, approve and deploy versions through the keel server after CI passes, roll back, freeze scopes, read versions, changes, deploys, status and redacted logs; create, rotate and revoke Postgres and MongoDB users with `keel db`; and change anything else on Dokploy (env, Compose, mounts, new databases, backups, start/stop) only through expiring plans a person approves. Use when the user wants to deploy, ship, promote, approve or roll back a version, freeze deploys, or see what a deploy would change; asks what runs where, whether a service is up, for logs, or why a deploy failed; needs a database user, DSN or password rotation for a service; wants to change an env variable, edit a Compose, add a mount, create a database or backup, start, stop or redeploy on Dokploy; prepare a repo for keel; or when a keel command fails (keel_managed, locked, unauthorized, forbidden, drift, ci_failed) — even without naming keel.
 metadata:
-  version: "0.6.0"
+  version: "0.7.0"
   owner: fundathyon
 ---
 
@@ -11,10 +11,13 @@ metadata:
 `keel` is one binary with two halves:
 
 - **keel versions and deploys** go through the keel server: `create-version`,
-  `versions`, `deploy`, `promote`, `rollback`, `lock`/`unlock`, `scopes`,
-  `deploys`, `changes`, `status`, `logs`. The
-  server queues a deploy and only touches Dokploy after the repository's
+  `versions`, `deploy`, `promote`, `rollback`, `approve`/`reject`,
+  `lock`/`unlock`, `scopes`, `deploys`, `changes`, `status`, `logs`, `whoami`.
+  The server queues a deploy and only touches Dokploy after the repository's
   GitHub Action reports that CI passed for that tag.
+- **Database credentials** go through the keel server too: `keel db` links a
+  Postgres or MongoDB service of Dokploy and creates, rotates and revokes its
+  users, writing each DSN to a scope's env without showing it.
 - **Direct Dokploy operation** uses the person's local Dokploy API key: redacted
   reads (`get …`, `env diff`, `api`, `compose diff`) and changes only through plans —
   `plan <kind>` describes the change, a person approves it, `apply` runs that
@@ -48,8 +51,9 @@ Every error kind and what to do: [references/errors.md](references/errors.md).
    Show the plan summary and its target first (step 3 of the Dokploy workflow).
    A yes to an earlier plan, to another service or to "do everything" is not a
    yes to this one. One plan, one approval, one apply.
-2. **Ask before `create-version`, `deploy`, `promote`, `rollback`, `lock` and
-   `unlock`.** They publish a tag, change what is running or who may deploy;
+2. **Ask before `create-version`, `deploy`, `promote`, `rollback`, `approve`,
+   `reject`, `lock`, `unlock` and every `keel db` change.** They publish a tag,
+   change what is running, who may deploy or who can reach a database;
    none of them is a plan, so your question is the only review. Say the
    version, the scope and what runs there now (`keel changes` shows the
    commits), and wait. `-y` skips keel's own confirmation, so it needs the
@@ -97,6 +101,9 @@ keel context --json      # keel org and app (this repo); Dokploy instance and wh
 | Promote what staging runs to production | `keel promote --from stg --to prod` |
 | To undo a deploy of a version | `keel rollback` (or `--rollback-on-failure` on deploy/promote) |
 | Freeze or unfreeze deploys of a scope | `keel lock -s <scope> -m <reason>`, `keel unlock -s <scope>` |
+| Approve or reject someone else's deploy waiting for approval | `keel approve <id>`, `keel reject <id> -m <reason>` |
+| A database user for a service, its DSN in a scope's env, rotate or revoke it | `keel db create <db> <user> -a … -s <scope>`, `keel db rotate`, `keel db revoke` |
+| A new Postgres or Mongo **service** on Dokploy | `keel plan postgres-create` / `mongo-create` → `keel apply`, then `keel db link` |
 | Compare env variables of two services (names only), or check some keys are equal | `keel env diff <svcA> <svcB> [--key KEY]` |
 | Prepare a repo for keel (workflow, app, secrets), or audit it | `keel init`, `keel init --check` |
 | Install these skills in a repo | `keel skills add keel-cli` |
@@ -183,6 +190,48 @@ deployer (deploy, promote, rollback), maintainer (also lock) or admin — that
 can change per app and scope (e.g. deployer on `stg`, viewer on `prod`). Check with
 `keel whoami` before acting for someone; on `forbidden` (33) report it and
 stop.
+
+Some scopes ask for approval: a deploy waits ("espera aprobación" in
+`keel deploys`) until another maintainer runs `keel approve <id>` or
+`keel reject <id> -m <reason>`. Only when the person asks; you can never
+approve your own. Inside an organization or app freeze window deploys are
+refused; `--force-freeze <reason>` overrides it (audited and notified) only
+when the person explicitly asks.
+
+## Workflow: database credentials (`keel db`)
+
+keel creates one login per service in a Postgres (a role, with access by
+schema) or MongoDB (a user in `admin`, with a role per database), generates
+its password and writes the DSN to a scope's env. Reading (`db list`, `db show`)
+needs viewer; every change needs a keel admin and `KEEL_SECRETS_KEY` on the
+server. All of it is audited.
+
+```sh
+keel db list --json                          # linked databases, engine, admin saved?, credential count
+keel db show <db> --json                     # by name or id: connection and managed users
+keel db schemas <db> --json                  # databases (and Postgres schemas) the admin sees, live
+keel db create <db> <user> -a public:read -a hooks:owner -s <scope> [--env POSTGRES_DSN] --json
+keel db create <db> <user> -a events:readwrite -s <scope> --json   # MongoDB: base:nivel, env MONGO_URL
+keel db rotate <db> <user> -y --json         # new password, rewritten in the same scope's env
+keel db revoke <db> <user> -y --json         # drops it (Postgres: what it owns passes to the admin)
+```
+
+- **Always pass `-s <scope>`.** The DSN goes to the scope's Dokploy env and
+  never passes through you; tell the person to redeploy the scope. Without
+  `-s` (or if writing the env fails) keel prints the password and DSN once:
+  never run that yourself — give the person the command for their terminal.
+- `-a` is `[base.]schema:nivel` in Postgres (`read`, `readwrite`, or `owner`
+  of a new schema for migrations) and `base:nivel` in MongoDB (`owner` is
+  `dbOwner`; the database may be new).
+- Admin credentials: `keel db admin <db> --from-dokploy` (no secret involved).
+  Typed ones are the person's: they run `keel db admin <db> --user <u>` in
+  their terminal. Never handle that password.
+- `link`, `set`, `unlink` and `admin` are setup a person asks for. keel reaches
+  the database through Dokploy's internal network, or `--connect-host/-port`
+  (Tailscale, a published port). A `502` that says `keel no alcanza` is that.
+- Errors: `forbidden` (33) not a keel admin; `error` with "KEEL_SECRETS_KEY"
+  means the server has database credentials off; `service_not_found` (4) is
+  an unknown database name (`keel db list`).
 
 ## Workflow: diagnose a failed or stuck deploy
 
@@ -400,68 +449,8 @@ Details and examples: [references/errors.md](references/errors.md).
 
 ## Setup (for the person)
 
-Install or update the binary. `keel update` downloads the latest release of
-the platform's binary from GitHub Releases (`reitmas32/keel`) and checks it
-against the release's `SHA256SUMS`; `keel update --check` only reports. For
-a first install, download the asset for the platform from the latest release
-and verify it:
-
-| Platform | Asset |
-| --- | --- |
-| Linux x86_64 / arm64 | `keel-x86_64-unknown-linux-musl` / `keel-aarch64-unknown-linux-musl` |
-| macOS Intel / Apple silicon | `keel-x86_64-apple-darwin` / `keel-aarch64-apple-darwin` |
-| Windows x86_64 / arm64 | `keel-x86_64-pc-windows-msvc.exe` / `keel-aarch64-pc-windows-msvc.exe` |
-
-```sh
-base=https://github.com/reitmas32/keel/releases/latest/download
-asset=keel-aarch64-apple-darwin
-curl -fsSLO "$base/$asset" && curl -fsSLO "$base/SHA256SUMS"
-grep " $asset\$" SHA256SUMS | shasum -a 256 -c -     # sha256sum -c on Linux
-install -m 755 "$asset" ~/.local/bin/keel
-```
-
-Downloading and installing a binary is the person's decision: offer these
-commands, do not run them unasked.
-
-Connect a keel organization (the person runs it; it asks for the personal
-token without echo, or reads `KEEL_TOKEN`):
-
-```sh
-keel login --org github.com:<org> --api-url https://keel.example.com/api
-keel use github.com:<org>          # switch the active org (~/.keel/current)
-```
-
-When the server sets `KEEL_API_AUTH=required`, every keel command needs that
-token; deploys record who asked for them (`requestedBy`).
-
-Link a repo to keel: `keel init` does it end to end and can be re-run safely.
-It creates the app in keel (admin role), links scopes (`--scope prod=<dokploy
-id or url>`, repeatable; at a terminal it offers Dokploy's services), stores
-the app's CI token as the `DEPLOY_API_TOKEN` secret through `gh` (by stdin —
-the token never reaches the terminal, the conversation or the JSON;
-`--secret <NAME>` picks another secret), sets the `KEEL_API_URL` variable,
-writes `.github/workflows/keel-release.yml`, and with `--pr` opens a PR from
-branch `keel/init`. `KEEL_API_URL` is the URL GitHub's runners reach:
-`--ci-api-url <url>` sets it (e.g. a public gateway in front of an internal
-keel; `keel login --ci-api-url` saves one for the whole org); without the flag
-a value the repo already has is kept — never "fix" it to the internal API URL.
-A repo whose own release workflow already reports to keel (calls `/ci-result`
-or has a `notify-keel` job, e.g. `.github/workflows/main.yml`) gets no
-`keel-release.yml`; `--workflow` writes it anyway — don't, unless asked. Without a terminal it needs `-y` to
-create the app. `--rotate-token` replaces the CI token and the secret in one
-step (confirm with the person first: it invalidates the token the CI uses).
-It stops before creating anything if `gh` is missing or logged out; never use
-`--no-github --show-token` for someone (that prints the token). `keel init
---check --json` only audits. Report its ▲ warnings: an API host GitHub can't
-reach (VPN, `.internal`) means deploys wait for a CI result that never comes.
-
-Install these skills elsewhere: `keel skills add keel-cli` (this repo, for
-Claude Code, Codex and Copilot), `-g` for the user, `keel skills update`.
-
-Dokploy access is optional (without it `get`, `plan`, `apply` and `backup`
-fail with `config`). One owner-only file per instance in
-`~/.keel/dokploy/instances/<org>.env` (chmod 600) with `DOKPLOY_URL`,
-`DOKPLOY_API_KEY` and `DOKPLOY_PATHS`. keel still reads an old
-`~/.config/dokploy-agent` until `keel config migrate` (`--dry-run` first)
-moves it. Check with `keel config check`, `keel targets` and `keel doctor`.
-The person edits these files; you never read or print them.
+Installing or updating the binary (`keel update`), connecting an organization
+(`keel login`, `keel use`), linking a repo (`keel init`), installing these
+skills and the optional Dokploy access are the person's steps: see
+[references/setup.md](references/setup.md). Offer the commands; do not run
+installs, logins or `init` unasked, and never read their credential files.

@@ -57,6 +57,7 @@ export interface DatabaseInfo {
   name: string;
   dokployUrl: string;
   dokployId: string;
+  engine: DatabaseProject["engine"];
   host: string;
   port: number;
   databaseName: string;
@@ -82,6 +83,7 @@ const toInfo = (d: DatabaseProject): DatabaseInfo => ({
   name: d.name,
   dokployUrl: d.dokployUrl,
   dokployId: d.dokployId,
+  engine: d.engine,
   host: d.host,
   port: d.port,
   databaseName: d.databaseName,
@@ -112,6 +114,7 @@ const depsOf = (ctx: AppContext, caller: Caller): DatabaseDeps => ({
   dokploy: ctx.dokploy,
   keyring: ctx.keyring,
   pg: ctx.pg,
+  mongo: ctx.mongo,
   via: { via: "api", ...(caller.tokenName && { token: caller.tokenName }) },
 });
 
@@ -257,7 +260,12 @@ export const databaseHandlers = {
         database.id,
         {
           roleName: body.roleName,
-          grants: body.grants.map((g) => ({ ...g, database: g.database?.trim() || database.databaseName })),
+          // In MongoDB an access is a database: `pagos:readwrite` names it in `schema` (the CLI's `[base.]schema`).
+          grants: body.grants.map((g) =>
+            database.engine === "mongo"
+              ? { database: g.database?.trim() || g.schema, schema: g.database?.trim() ? g.schema : "", level: g.level }
+              : { ...g, database: g.database?.trim() || database.databaseName },
+          ),
           scopeId: await scopeIdOf(ctx.store, body),
           envVariable: body.envVariable ?? null,
         },
