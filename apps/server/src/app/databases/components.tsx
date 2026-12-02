@@ -336,12 +336,15 @@ export function NewRoleForm({
   const [roleName, setRoleName] = useState("");
   const [rows, setRows] = useState<GrantRow[]>([{ key: 0, database: firstDb, schema: "", level: "owner" }]);
   const [target, setTarget] = useState<"scope" | "show">(scopes.length > 0 ? "scope" : "show");
+  const [scopeId, setScopeId] = useState(scopes[0]?.id ?? "");
+  const [envVariable, setEnvVariable] = useState("");
   const form = useRef<HTMLFormElement>(null);
 
   useEffect(() => {
     if (!state.ok) return;
     form.current?.reset();
     setRoleName("");
+    setEnvVariable("");
     setRows([{ key: 0, database: firstDb, schema: "", level: "owner" }]);
   }, [state, firstDb]);
 
@@ -360,17 +363,28 @@ export function NewRoleForm({
         },
   );
 
+  const scopeLabel = scopes.find((s) => s.id === scopeId)?.label;
+  const levelWord = { read: "lectura en", readwrite: "lectura y escritura en", owner: "dueño de" } as const;
+  const summary = grants
+    .filter((g) => g.database && (mongo || g.schema))
+    .map((g) => `${levelWord[g.level]} ${mongo ? g.database : `${g.database}.${g.schema}`}`);
+
   return (
     <>
-      <form ref={form} action={action} className="form-panel">
-        <div className="form-grid">
-          <div className="field span-6">
-            <label className="label" htmlFor="role-name">
-              Nombre del rol
-            </label>
+      <form ref={form} action={action} className="form-panel cred-form">
+        <section className="cred-step">
+          <div className="cred-step-head">
+            <span className="cred-step-num">1</span>
+            <div>
+              <h4 className="cred-step-title">Rol</h4>
+              <p className="hint">Minúsculas, números y _. keel genera la contraseña.</p>
+            </div>
+          </div>
+          <div className="cred-step-body">
             <input
               id="role-name"
-              className="input"
+              aria-label="Nombre del rol"
+              className="input cred-role-input"
               name="roleName"
               required
               pattern="[a-z_][a-z0-9_]*"
@@ -379,106 +393,112 @@ export function NewRoleForm({
               onChange={(e) => setRoleName(e.target.value)}
               placeholder="webhooks_dev"
             />
-            <span className="field-hint">Minúsculas, números y _. keel genera la contraseña.</span>
           </div>
-        </div>
+        </section>
 
-        <fieldset className="form-stack">
-          <legend className="label">Acceso</legend>
-          {rows.map((row) => {
-            const level = levels.find((l) => l.value === row.level);
-            // MongoDB: an owner row names a (new) database instead of picking one.
-            const pickDatabase = !(mongo && row.level === "owner");
-            return (
-              <div key={row.key} className="form-grid">
-                {pickDatabase && (
-                  <div className={`field ${mongo ? "span-7" : "span-3"}`}>
-                    <label className="label" htmlFor={`grant-db-${row.key}`}>
-                      Base
-                    </label>
-                    <select
-                      id={`grant-db-${row.key}`}
-                      className="input"
-                      value={row.database}
-                      onChange={(e) => update(row.key, { database: e.target.value, schema: "" })}
-                    >
-                      {objects.map((o) => (
-                        <option key={o.database} value={o.database}>
-                          {o.database}
-                        </option>
+        <section className="cred-step">
+          <div className="cred-step-head">
+            <span className="cred-step-num">2</span>
+            <div>
+              <h4 className="cred-step-title">Acceso</h4>
+              <p className="hint">
+                {mongo ? "Una fila por base que el rol puede usar." : "Una fila por schema que el rol puede usar."}
+              </p>
+            </div>
+          </div>
+          <div className="cred-step-body grant-rows">
+            {rows.map((row) => {
+              const level = levels.find((l) => l.value === row.level);
+              // MongoDB: an owner row names a (new) database instead of picking one.
+              const pickDatabase = !(mongo && row.level === "owner");
+              return (
+                <div key={row.key} className="grant-row">
+                  <div className="grant-row-top">
+                    <div className="segmented" role="radiogroup" aria-label="Nivel de acceso">
+                      {levels.map((l) => (
+                        <label key={l.value}>
+                          <input
+                            type="radio"
+                            name={`grant-level-${row.key}`}
+                            value={l.value}
+                            checked={row.level === l.value}
+                            onChange={() => update(row.key, { level: l.value, schema: "" })}
+                          />
+                          {l.label}
+                        </label>
                       ))}
-                    </select>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      aria-label="Quitar acceso"
+                      title="Quitar acceso"
+                      disabled={rows.length === 1}
+                      onClick={() => setRows((current) => current.filter((r) => r.key !== row.key))}
+                    >
+                      <IconTrash />
+                    </button>
                   </div>
-                )}
-                <div className="field span-4">
-                  <label className="label" htmlFor={`grant-level-${row.key}`}>
-                    Nivel
-                  </label>
-                  <select
-                    id={`grant-level-${row.key}`}
-                    className="input"
-                    value={row.level}
-                    onChange={(e) => update(row.key, { level: e.target.value as Level, schema: "" })}
-                  >
-                    {levels.map((l) => (
-                      <option key={l.value} value={l.value}>
-                        {l.label}
-                      </option>
-                    ))}
-                  </select>
-                  <span className="field-hint">{level?.hint}</span>
-                </div>
-                {(!mongo || row.level === "owner") && (
-                  <div className={`field ${mongo ? "span-7" : "span-4"}`}>
-                    <label className="label" htmlFor={`grant-schema-${row.key}`}>
-                      {mongo ? "Base (nueva o existente)" : row.level === "owner" ? "Schema nuevo" : "Schema"}
-                    </label>
-                    {row.level === "owner" ? (
-                      <input
-                        id={`grant-schema-${row.key}`}
-                        className="input"
-                        pattern={mongo ? undefined : "[a-z_][a-z0-9_]*"}
-                        value={row.schema}
-                        onChange={(e) => update(row.key, { schema: e.target.value })}
-                        placeholder={roleName || "webhooks"}
-                      />
-                    ) : (
-                      <select
-                        id={`grant-schema-${row.key}`}
-                        className="input"
-                        required
-                        value={row.schema}
-                        onChange={(e) => update(row.key, { schema: e.target.value })}
-                      >
-                        <option value="">Elige…</option>
-                        {schemasOf(row.database).map((s) => (
-                          <option key={s} value={s}>
-                            {s}
-                          </option>
-                        ))}
-                      </select>
+                  <div className="grant-row-fields">
+                    {pickDatabase && (
+                      <div className="field">
+                        <label className="label" htmlFor={`grant-db-${row.key}`}>
+                          Base
+                        </label>
+                        <select
+                          id={`grant-db-${row.key}`}
+                          className="input"
+                          value={row.database}
+                          onChange={(e) => update(row.key, { database: e.target.value, schema: "" })}
+                        >
+                          {objects.map((o) => (
+                            <option key={o.database} value={o.database}>
+                              {o.database}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                    {(!mongo || row.level === "owner") && (
+                      <div className="field">
+                        <label className="label" htmlFor={`grant-schema-${row.key}`}>
+                          {mongo ? "Base (nueva o existente)" : row.level === "owner" ? "Schema nuevo" : "Schema"}
+                        </label>
+                        {row.level === "owner" ? (
+                          <input
+                            id={`grant-schema-${row.key}`}
+                            className="input"
+                            pattern={mongo ? undefined : "[a-z_][a-z0-9_]*"}
+                            value={row.schema}
+                            onChange={(e) => update(row.key, { schema: e.target.value })}
+                            placeholder={roleName || "webhooks"}
+                          />
+                        ) : (
+                          <select
+                            id={`grant-schema-${row.key}`}
+                            className="input"
+                            required
+                            value={row.schema}
+                            onChange={(e) => update(row.key, { schema: e.target.value })}
+                          >
+                            <option value="">Elige…</option>
+                            {schemasOf(row.database).map((s) => (
+                              <option key={s} value={s}>
+                                {s}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
                     )}
                   </div>
-                )}
-                <div className="field span-1">
-                  <span className="label">&nbsp;</span>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    aria-label="Quitar acceso"
-                    disabled={rows.length === 1}
-                    onClick={() => setRows((current) => current.filter((r) => r.key !== row.key))}
-                  >
-                    <IconTrash />
-                  </button>
+                  <p className="field-hint">{level?.hint}</p>
                 </div>
-              </div>
-            );
-          })}
-          <div>
+              );
+            })}
             <button
               type="button"
-              className="btn btn-outline btn-sm"
+              className="grant-add"
               onClick={() =>
                 setRows((current) => [
                   ...current,
@@ -490,71 +510,112 @@ export function NewRoleForm({
               {mongo ? "Otra base" : "Otro schema"}
             </button>
           </div>
-        </fieldset>
+        </section>
         <input type="hidden" name="grants" value={JSON.stringify(grants)} />
 
-        <fieldset className="form-stack">
-          <legend className="label">DSN</legend>
-          <div className="segmented" role="radiogroup" aria-label="Qué hacer con el DSN">
-            <label>
-              <input
-                type="radio"
-                name="target"
-                value="scope"
-                checked={target === "scope"}
-                disabled={scopes.length === 0}
-                onChange={() => setTarget("scope")}
-              />
-              Escribirlo en el env de un scope
-            </label>
-            <label>
-              <input
-                type="radio"
-                name="target"
-                value="show"
-                checked={target === "show"}
-                onChange={() => setTarget("show")}
-              />
-              Mostrarlo una vez
-            </label>
-          </div>
-          {target === "scope" && (
-            <div className="form-grid">
-              <div className="field span-7">
-                <label className="label" htmlFor="role-scope">
-                  Scope
-                </label>
-                <select id="role-scope" className="input" name="scopeId" required>
-                  {scopes.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.label}
-                    </option>
-                  ))}
-                </select>
-                <span className="field-hint">
-                  keel escribe la variable en el Environment del servicio en Dokploy sin mostrar el valor. En un
-                  Compose, la variable debe llegar al contenedor (<code>env_file</code> o{" "}
-                  <code>${`{${variable}}`}</code>).
-                </span>
-              </div>
-              <div className="field span-5">
-                <label className="label" htmlFor="role-variable">
-                  Variable
-                </label>
-                <input
-                  id="role-variable"
-                  className="input"
-                  name="envVariable"
-                  pattern="[A-Za-z_][A-Za-z0-9_]*"
-                  placeholder={variable}
-                />
-              </div>
+        <section className="cred-step">
+          <div className="cred-step-head">
+            <span className="cred-step-num">3</span>
+            <div>
+              <h4 className="cred-step-title">{mongo ? "URL de conexión" : "DSN"}</h4>
+              <p className="hint">Dónde deja keel la cadena de conexión con la contraseña.</p>
             </div>
-          )}
-        </fieldset>
+          </div>
+          <div className="cred-step-body">
+            <div className="choice-cards" role="radiogroup" aria-label="Qué hacer con el DSN">
+              <label className="choice-card">
+                <input
+                  type="radio"
+                  name="target"
+                  value="scope"
+                  checked={target === "scope"}
+                  disabled={scopes.length === 0}
+                  onChange={() => setTarget("scope")}
+                />
+                <span className="choice-card-title">En el env de un scope</span>
+                <span className="choice-card-text">
+                  {scopes.length === 0
+                    ? "No hay scopes donde escribirlo."
+                    : "keel lo escribe en Dokploy sin mostrarlo. Nadie lo ve."}
+                </span>
+              </label>
+              <label className="choice-card">
+                <input
+                  type="radio"
+                  name="target"
+                  value="show"
+                  checked={target === "show"}
+                  onChange={() => setTarget("show")}
+                />
+                <span className="choice-card-title">Mostrarlo una vez</span>
+                <span className="choice-card-text">Lo copias tú; keel no lo vuelve a mostrar.</span>
+              </label>
+            </div>
+            {target === "scope" && (
+              <>
+                <div className="form-grid">
+                  <div className="field span-7">
+                    <label className="label" htmlFor="role-scope">
+                      Scope
+                    </label>
+                    <select
+                      id="role-scope"
+                      className="input"
+                      name="scopeId"
+                      required
+                      value={scopeId}
+                      onChange={(e) => setScopeId(e.target.value)}
+                    >
+                      {scopes.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field span-5">
+                    <label className="label" htmlFor="role-variable">
+                      Variable
+                    </label>
+                    <input
+                      id="role-variable"
+                      className="input"
+                      name="envVariable"
+                      pattern="[A-Za-z_][A-Za-z0-9_]*"
+                      placeholder={variable}
+                      value={envVariable}
+                      onChange={(e) => setEnvVariable(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <p className="field-hint">
+                  En un Compose, la variable debe llegar al contenedor (<code>env_file</code> o{" "}
+                  <code>${`{${envVariable || variable}}`}</code>). Redespliega el servicio para que la tome.
+                </p>
+              </>
+            )}
+          </div>
+        </section>
 
-        <div className="form-actions">
-          <span />
+        <div className="cred-footer">
+          <p className="cred-summary">
+            {roleName && summary.length > 0 ? (
+              <>
+                Se crea <code>{roleName}</code> con {summary.join(", ")}
+                {target === "scope" && scopeLabel ? (
+                  <>
+                    {" "}
+                    · {envVariable || variable} en {scopeLabel}
+                  </>
+                ) : (
+                  " · el DSN se muestra una vez"
+                )}
+                .
+              </>
+            ) : (
+              <span className="muted">Pon un nombre y elige a qué tiene acceso.</span>
+            )}
+          </p>
           <button type="submit" className="btn" disabled={pending || objects.length === 0}>
             <IconPlus />
             {pending ? "Creando…" : "Crear credencial"}

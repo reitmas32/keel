@@ -2390,6 +2390,18 @@ button.template-var:hover {
   min-width: 68rem;
 }
 
+/* Links in the apps and databases tables: no underline until hover. */
+.apps-table a,
+.plain-links a {
+  text-decoration: none;
+}
+.apps-table a:hover,
+.plain-links a:hover {
+  text-decoration: underline;
+  text-decoration-color: hsl(var(--muted-foreground) / 0.6);
+  text-underline-offset: 3px;
+}
+
 .table tbody tr.row-attention {
   background: hsl(var(--muted) / 0.35);
 }
@@ -2407,12 +2419,7 @@ button.template-var:hover {
 }
 
 .underline-link {
-  text-decoration: underline;
-  text-decoration-color: hsl(var(--border));
   text-underline-offset: 3px;
-}
-.underline-link:hover {
-  text-decoration-color: currentColor;
 }
 
 .tech-pill {
@@ -2432,10 +2439,6 @@ button.template-var:hover {
   min-height: 2rem;
   font-size: 0.8125rem;
   white-space: nowrap;
-}
-a.logo-link:hover {
-  text-decoration: underline;
-  text-underline-offset: 3px;
 }
 
 .logo-inline {
@@ -2562,4 +2565,174 @@ a.logo-link:hover {
 .grant-none {
   border-style: dashed;
   color: hsl(var(--muted-foreground));
+}
+
+/* New credential form: three numbered steps, the access rows as cards, and a summary next to the button. */
+.cred-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.cred-step {
+  display: grid;
+  grid-template-columns: 14rem minmax(0, 1fr);
+  gap: 1.5rem;
+  padding: 1.25rem 0;
+  border-top: 1px solid hsl(var(--border));
+}
+.cred-step:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.cred-step-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+}
+
+.cred-step-num {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: 999px;
+  background: hsl(var(--muted));
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.cred-step-title {
+  margin: 0.125rem 0 0.25rem;
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+
+.cred-step-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.cred-role-input {
+  max-width: 22rem;
+}
+
+.grant-rows {
+  gap: 0.625rem;
+}
+
+.grant-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 0.875rem;
+  border: 1px solid hsl(var(--border));
+  border-radius: var(--radius);
+  background: hsl(var(--muted) / 0.25);
+}
+
+.grant-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.grant-row-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  gap: 0.75rem;
+}
+
+.grant-add {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  height: 2.5rem;
+  border: 1px dashed hsl(var(--border));
+  border-radius: var(--radius);
+  background: transparent;
+  color: hsl(var(--muted-foreground));
+  font: inherit;
+  font-size: 0.8125rem;
+  cursor: pointer;
+}
+.grant-add:hover {
+  border-color: hsl(var(--muted-foreground));
+  color: hsl(var(--foreground));
+}
+
+.choice-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 0.625rem;
+}
+
+.choice-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.75rem 0.875rem;
+  border: 1px solid hsl(var(--border));
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+.choice-card input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+.choice-card:has(input:checked) {
+  border-color: hsl(var(--foreground) / 0.7);
+  background: hsl(var(--muted) / 0.35);
+}
+.choice-card:has(input:disabled) {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.choice-card:has(input:focus-visible) {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+
+.choice-card-title {
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+.choice-card-text {
+  font-size: 0.8125rem;
+  color: hsl(var(--muted-foreground));
+}
+
+.cred-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid hsl(var(--border));
+}
+
+.cred-summary {
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
+
+@media (max-width: 48rem) {
+  .cred-step {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.75rem;
+  }
+  .cred-footer {
+    flex-direction: column;
+    align-items: stretch;
+  }
 }
