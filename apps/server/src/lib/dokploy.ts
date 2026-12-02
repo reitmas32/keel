@@ -27,6 +27,47 @@ export interface DokployClient {
   findService(kind: ScopeKind, id: string): Promise<DokployServiceInfo | undefined>;
   /** Every application and compose of every project and environment. Throws DokployError when Dokploy fails. */
   listServices(): Promise<DokployServiceInfo[]>;
+  /**
+   * A Postgres (`postgres.one`) or MongoDB (`mongo.one`) service, or undefined when Dokploy says it doesn't exist. Its
+   * credentials are only returned for keel to encrypt; they never reach a log or the browser. Throws DokployError
+   * when Dokploy fails.
+   */
+  findDatabase(engine: DatabaseEngine, id: string): Promise<DokployDatabaseInfo | undefined>;
+  /**
+   * Sets `name=value` in the Environment of an application or compose, adding the line when it is missing, without
+   * redeploying. Returns whether the variable was added or replaced.
+   */
+  setServiceEnv(target: { kind: ScopeKind; id: string }, name: string, value: string): Promise<"added" | "updated">;
+}
+
+/** The database services keel manages credentials for. */
+export const DATABASE_ENGINES = ["postgres", "mongo"] as const;
+export type DatabaseEngine = (typeof DATABASE_ENGINES)[number];
+export const ENGINE_LABELS: Record<DatabaseEngine, string> = { postgres: "Postgres", mongo: "MongoDB" };
+/** The port each engine listens on inside Dokploy's network. */
+const ENGINE_PORTS: Record<DatabaseEngine, number> = { postgres: 5432, mongo: 27017 };
+
+/** A Postgres or MongoDB service of Dokploy, as a database project needs it. */
+export interface DokployDatabaseInfo {
+  id: string;
+  engine: DatabaseEngine;
+  name: string;
+  /** The service's name on Dokploy's network: the host other services reach it at. */
+  appName: string;
+  /** The port inside Dokploy's network (5432 for Postgres, 27017 for MongoDB). */
+  internalPort: number;
+  /** The port published on the server, if any. */
+  externalPort: number | null;
+  /** The database Dokploy created (Postgres), or `admin`, where MongoDB keeps its users. */
+  databaseName: string;
+  /** The superuser Dokploy created it with (POSTGRES_USER / MONGO_INITDB_ROOT_USERNAME…), when Dokploy exposes them. */
+  databaseUser: string | null;
+  databasePassword: string | null;
+  project: string;
+  environment: string | null;
+  /** The Dokploy server it runs on (null: Dokploy's own server). */
+  serverId: string | null;
+  dashboardUrl: string;
 }
 
 /** A Dokploy application or compose, with where it lives and its dashboard URL. */
@@ -59,6 +100,32 @@ export const DEFAULT_TAG_VARIABLE = "DOCKER_TAG";
  * Extracts the service id from a Dokploy dashboard URL, e.g.
  * `https://dokploy.example.com/dashboard/project/<p>/environment/<e>/services/application/<id>`.
  */
+/**
+ * A Dokploy database service from its dashboard URL (`…/services/postgres/<id>`, `…/services/mongo/<id>`), or a bare
+ * id, whose engine is then unknown (null).
+ */
+export function parseDokployDatabase(input: string): { engine: DatabaseEngine | null; id: string } | undefined {
+  const value = input.trim();
+  if (/^[A-Za-z0-9_-]{4,}$/.test(value)) return { engine: null, id: value };
+  try {
+    const match = new URL(value).pathname.match(/\/services\/(postgres|mongo)\/([A-Za-z0-9_-]+)\/?$/);
+    return match ? { engine: match[1] as DatabaseEngine, id: match[2] as string } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Sets `name=value` in a dotenv block like setEnvVariable, and appends the line when the variable isn't there. The
+ * value is inserted literally (no `$` replacement patterns).
+ */
+export function upsertEnvVariable(env: string, name: string, value: string): { env: string; added: boolean } {
+  const line = new RegExp(`^(\\s*(?:export\\s+)?${name}\\s*=).*$`, "m");
+  if (line.test(env)) return { env: env.replace(line, (_match, start: string) => `${start}${value}`), added: false };
+  const base = env.replace(/\s+$/, "");
+  return { env: `${base}${base ? "\n" : ""}${name}=${value}\n`, added: true };
+}
+
 export function parseDokployServiceUrl(url: string): { kind: ScopeKind; id: string } | undefined {
   let pathname: string;
   try {
@@ -76,7 +143,7 @@ export function parseDokployServiceUrl(url: string): { kind: ScopeKind; id: stri
  */
 export function dokployDashboardUrl(
   baseUrl: string,
-  service: { kind: ScopeKind; id: string; projectId?: string | null; environmentId?: string | null },
+  service: { kind: ScopeKind | DatabaseEngine; id: string; projectId?: string | null; environmentId?: string | null },
 ): string {
   const base = `${baseUrl.replace(/\/+$/, "")}/dashboard`;
   const project = service.projectId ? `/project/${service.projectId}` : "";
@@ -114,6 +181,21 @@ interface DokployApplication {
 interface DokployCompose {
   composeId: string;
   env: string | null;
+}
+
+interface DokployApplicationEnv {
+  env: string | null;
+  buildArgs?: string | null;
+  buildSecrets?: string | null;
+}
+
+/** What `postgres.one` and `mongo.one` return that keel reads. */
+interface DokployDatabaseRecord extends DokployServiceRecord {
+  databaseName?: string;
+  databaseUser?: string | null;
+  databasePassword?: string | null;
+  externalPort?: number | null;
+  serverId?: string | null;
 }
 
 /** The fields `describe()` reads; `application.one` and `compose.one` both carry them. */
@@ -289,6 +371,58 @@ export class HttpDokployClient implements DokployClient {
       else add(project, project);
     }
     return services;
+  }
+
+  async findDatabase(engine: DatabaseEngine, id: string): Promise<DokployDatabaseInfo | undefined> {
+    let record: DokployDatabaseRecord;
+    try {
+      record = await this.get<DokployDatabaseRecord>(`${engine}.one`, { [`${engine}Id`]: id });
+    } catch (error) {
+      if (error instanceof DokployError && error.status === 404) return undefined;
+      throw error;
+    }
+    if (!record?.appName) return undefined;
+    const environment = record.environment;
+    const projectId = environment?.projectId ?? environment?.project?.projectId ?? record.projectId ?? null;
+    const environmentId = record.environmentId ?? environment?.environmentId ?? null;
+    return {
+      id,
+      engine,
+      name: record.name ?? id,
+      appName: record.appName,
+      internalPort: ENGINE_PORTS[engine],
+      externalPort: record.externalPort ?? null,
+      databaseName: engine === "mongo" ? "admin" : record.databaseName || "postgres",
+      databaseUser: record.databaseUser || null,
+      databasePassword: record.databasePassword || null,
+      project: environment?.project?.name ?? record.project?.name ?? "",
+      environment: environment?.name ?? null,
+      serverId: record.serverId ?? null,
+      dashboardUrl: dokployDashboardUrl(this.baseUrl, { kind: engine, id, projectId, environmentId }),
+    };
+  }
+
+  async setServiceEnv(
+    target: { kind: ScopeKind; id: string },
+    name: string,
+    value: string,
+  ): Promise<"added" | "updated"> {
+    if (target.kind === "compose") {
+      const compose = await this.get<DokployCompose>("compose.one", { composeId: target.id });
+      const { env, added } = upsertEnvVariable(compose.env ?? "", name, value);
+      await this.post("compose.saveEnvironment", { composeId: target.id, env });
+      return added ? "added" : "updated";
+    }
+    const app = await this.get<DokployApplicationEnv>("application.one", { applicationId: target.id });
+    const { env, added } = upsertEnvVariable(app.env ?? "", name, value);
+    // saveEnvironment replaces the build args (and secrets) too: send them back as they are.
+    await this.post("application.saveEnvironment", {
+      applicationId: target.id,
+      env,
+      buildArgs: app.buildArgs ?? "",
+      ...(app.buildSecrets !== undefined && { buildSecrets: app.buildSecrets ?? "" }),
+    });
+    return added ? "added" : "updated";
   }
 
   private async deployApplication(applicationId: string, tag: string): Promise<string> {

@@ -23,7 +23,14 @@ export default defineConfig({
           name: process.env.TEST_POSTGRES_DSN ? "server (postgres)" : "server (pglite)",
           root,
           include: ["src/**/*.test.ts"],
-          exclude: ["src/lib/auth.test.ts", "src/lib/env.test.ts", "src/lib/dokploy.test.ts"],
+          exclude: [
+            "src/lib/auth.test.ts",
+            "src/lib/env.test.ts",
+            "src/lib/dokploy.test.ts",
+            "src/lib/secrets.test.ts",
+            "src/lib/pg-admin.test.ts",
+            "src/lib/mongo-admin.test.ts",
+          ],
           setupFiles,
           env: { KEEL_TEST_DB: "postgres" },
           // PGlite boots a WASM Postgres per test file.

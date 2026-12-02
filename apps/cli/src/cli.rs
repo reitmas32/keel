@@ -261,6 +261,15 @@ pub enum Command {
         #[arg(long)]
         workflow: bool,
     },
+    /// Bases de datos: Postgres y MongoDB de Dokploy cuyos usuarios keel crea, rota y revoca.
+    #[command(
+        visible_alias = "database",
+        after_help = "Ejemplos:\n  keel db link https://dokploy…/services/postgres/<id> --name pagos\n  keel db admin pagos --from-dokploy\n  keel db create pagos webhooks_dev --access public:read --access hooks:owner -s dev --env POSTGRES_DSN\n  keel db create pagos reportes --access konectus.public:read   (muestra el DSN una vez)\n  keel db rotate pagos webhooks_dev -y\n  keel db create eventos hooks -a eventos:readwrite -a hooks:owner -s dev   (MongoDB: base:nivel, DSN en MONGO_URL)\n\nLas contraseñas las genera keel; solo se muestran una vez y nunca pasan por argv.\nCambiar algo exige ser admin de keel y KEEL_SECRETS_KEY en el servidor."
+    )]
+    Db {
+        #[command(subcommand)]
+        command: DbCommand,
+    },
     /// Skills para agentes (Claude Code, Codex, Copilot) publicados en el repo de keel.
     Skills {
         #[command(subcommand)]
@@ -377,6 +386,104 @@ pub enum EnvCommand {
         /// Compara solo esta variable (se puede repetir): «iguales» si coinciden en A y B.
         #[arg(long = "key", value_name = "KEY")]
         keys: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum DbCommand {
+    /// Bases vinculadas, su admin y cuántas credenciales gestiona keel.
+    #[command(visible_alias = "ls")]
+    List,
+    /// Una base: conexión, admin y sus credenciales gestionadas.
+    Show {
+        /// Nombre o id de la base en keel.
+        db: String,
+    },
+    /// Vincula un Postgres o MongoDB de Dokploy por su URL o id (admin de keel).
+    Link {
+        /// URL de la base en Dokploy (…/services/postgres/<id> o …/services/mongo/<id>) o su id.
+        dokploy: String,
+        /// Nombre en keel (por defecto proyecto/entorno/servicio).
+        #[arg(long)]
+        name: Option<String>,
+        /// Host por el que keel alcanza la base si no es el interno de Dokploy
+        /// (p. ej. su IP de Tailscale).
+        #[arg(long, value_name = "HOST")]
+        connect_host: Option<String>,
+        /// Puerto publicado, con --connect-host.
+        #[arg(long, value_name = "PUERTO")]
+        connect_port: Option<u16>,
+    },
+    /// Cambia el nombre o por dónde conecta keel (vacío quita el override).
+    Set {
+        db: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, value_name = "HOST")]
+        connect_host: Option<String>,
+        #[arg(long, value_name = "PUERTO")]
+        connect_port: Option<String>,
+    },
+    /// keel olvida la base y sus credenciales; los usuarios siguen en la base.
+    Unlink {
+        db: String,
+        /// No pedir confirmación (obligatorio sin terminal interactiva).
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Guarda (cifradas) las credenciales de admin con que keel gestiona roles; prueba
+    /// la conexión antes.
+    Admin {
+        db: String,
+        /// Usa el usuario y la contraseña con que Dokploy creó la base.
+        #[arg(long, conflicts_with_all = ["user", "password_stdin", "forget"])]
+        from_dokploy: bool,
+        /// Usuario admin; la contraseña se pregunta sin eco o llega por --password-stdin.
+        #[arg(long, conflicts_with = "forget")]
+        user: Option<String>,
+        /// Lee la contraseña de la primera línea de stdin (nunca por argv).
+        #[arg(long, requires = "user")]
+        password_stdin: bool,
+        /// Borra las credenciales de admin guardadas.
+        #[arg(long)]
+        forget: bool,
+    },
+    /// Bases (y schemas, en Postgres) que ve el admin, en vivo.
+    Schemas { db: String },
+    /// Crea un rol con contraseña generada por keel y escribe su DSN en el env de un
+    /// scope (--scope) o lo muestra una vez.
+    Create {
+        db: String,
+        /// Nombre del rol (minúsculas, números y _); si se omite, se pregunta.
+        role: Option<String>,
+        /// Acceso [base.]schema:nivel (read, readwrite u owner de un schema nuevo).
+        /// En MongoDB es base:nivel (owner: rol dbOwner, la base puede ser nueva).
+        /// Se puede repetir; sin él se pregunta.
+        #[arg(short = 'a', long = "access", value_name = "[BASE.]SCHEMA:NIVEL", value_parser = crate::keel::db::parse_access)]
+        access: Vec<crate::keel::db::Access>,
+        /// Scope cuyo env recibe el DSN (de esta carpeta, o de --repo) en vez de mostrarlo.
+        #[arg(short = 's', long, value_name = "SCOPE")]
+        scope: Option<String>,
+        /// Repo del scope (owner/nombre), si no es el de esta carpeta.
+        #[arg(long, requires = "scope")]
+        repo: Option<String>,
+        /// Variable del DSN (POSTGRES_DSN por defecto; MONGO_URL en MongoDB).
+        #[arg(long = "env", value_name = "VARIABLE", requires = "scope")]
+        env: Option<String>,
+    },
+    /// Nueva contraseña para un rol: va a su scope o se muestra una vez.
+    Rotate {
+        db: String,
+        role: String,
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Borra el usuario de la base (en Postgres, lo que posee pasa al admin) y keel lo olvida.
+    Revoke {
+        db: String,
+        role: String,
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -563,6 +670,68 @@ pub async fn run(cli: Cli) -> Result<()> {
                 },
             )
             .await
+        }
+        Command::Db { command } => {
+            use crate::keel::db::{self, CreateArgs, DbAction};
+            let action = match command {
+                DbCommand::List => DbAction::List,
+                DbCommand::Show { db } => DbAction::Show { db },
+                DbCommand::Link {
+                    dokploy,
+                    name,
+                    connect_host,
+                    connect_port,
+                } => DbAction::Link {
+                    dokploy,
+                    name,
+                    connect_host,
+                    connect_port,
+                },
+                DbCommand::Set {
+                    db,
+                    name,
+                    connect_host,
+                    connect_port,
+                } => DbAction::Set {
+                    db,
+                    name,
+                    connect_host,
+                    connect_port,
+                },
+                DbCommand::Unlink { db, yes } => DbAction::Unlink { db, yes },
+                DbCommand::Admin {
+                    db,
+                    from_dokploy,
+                    user,
+                    password_stdin,
+                    forget,
+                } => DbAction::Admin {
+                    db,
+                    from_dokploy,
+                    user,
+                    password_stdin,
+                    forget,
+                },
+                DbCommand::Schemas { db } => DbAction::Schemas { db },
+                DbCommand::Create {
+                    db,
+                    role,
+                    access,
+                    scope,
+                    repo,
+                    env,
+                } => DbAction::Create(CreateArgs {
+                    db,
+                    role,
+                    access,
+                    scope,
+                    repo,
+                    env,
+                }),
+                DbCommand::Rotate { db, role, yes } => DbAction::Rotate { db, role, yes },
+                DbCommand::Revoke { db, role, yes } => DbAction::Revoke { db, role, yes },
+            };
+            db::db(&ctx, action).await
         }
         Command::Skills { command, scope } => {
             let action = match command {

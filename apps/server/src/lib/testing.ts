@@ -5,7 +5,9 @@ import type { AppContext } from "./context";
 import type { Db } from "./db";
 import { openSqliteDb } from "./db-sqlite";
 import {
+  type DatabaseEngine,
   type DokployClient,
+  type DokployDatabaseInfo,
   type DokployDeploymentStatus,
   DokployError,
   type DokployServiceInfo,
@@ -109,6 +111,61 @@ export class FakeDokploy implements DokployClient {
   async listServices() {
     if (this.servicesError) throw new DokployError(this.servicesError);
     return this.services;
+  }
+
+  /** What `findDatabase` sees. Their credentials are test values. */
+  databases: DokployDatabaseInfo[] = [
+    {
+      id: "pg789",
+      engine: "postgres",
+      name: "konectus-db",
+      appName: "dev-konectus-db-a1",
+      internalPort: 5432,
+      externalPort: null,
+      databaseName: "konectus",
+      databaseUser: "postgres",
+      databasePassword: "dokploy-test-password",
+      project: "DEV",
+      environment: "production",
+      serverId: null,
+      dashboardUrl: "https://dokploy.example.com/dashboard/project/p1/environment/e1/services/postgres/pg789",
+    },
+    {
+      id: "mg456",
+      engine: "mongo",
+      name: "konectus-mongo",
+      appName: "dev-konectus-mongo-b2",
+      internalPort: 27017,
+      externalPort: null,
+      databaseName: "admin",
+      databaseUser: "mongo",
+      databasePassword: "dokploy-test-mongo-password",
+      project: "DEV",
+      environment: "production",
+      serverId: null,
+      dashboardUrl: "https://dokploy.example.com/dashboard/project/p1/environment/e1/services/mongo/mg456",
+    },
+  ];
+
+  /** The Postgres services only (the default of the database tests). */
+  get postgres() {
+    return this.databases.filter((d) => d.engine === "postgres");
+  }
+
+  async findDatabase(engine: DatabaseEngine, id: string) {
+    if (this.servicesError) throw new DokployError(this.servicesError);
+    return this.databases.find((d) => d.engine === engine && d.id === id);
+  }
+
+  /** Every env write: the service, the variable and its value. `envError` makes it fail. */
+  envWrites: { kind: string; id: string; name: string; value: string }[] = [];
+  envError: string | undefined;
+
+  async setServiceEnv(target: { kind: DokployTarget["kind"]; id: string }, name: string, value: string) {
+    if (this.envError) throw new DokployError(this.envError);
+    const existed = this.envWrites.some((w) => w.kind === target.kind && w.id === target.id && w.name === name);
+    this.envWrites.push({ ...target, name, value });
+    return existed ? ("updated" as const) : ("added" as const);
   }
 }
 

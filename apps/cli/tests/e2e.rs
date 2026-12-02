@@ -109,6 +109,29 @@ impl World {
     }
 
     fn keel_env(&self, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+        self.command(cwd, args, env).output().unwrap()
+    }
+
+    /// `keel` with `input` on its stdin.
+    fn keel_input(&self, cwd: &Path, args: &[&str], input: &str) -> Output {
+        use std::io::Write;
+        let mut child = self
+            .command(cwd, args, &[])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    fn command(&self, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_keel"));
         command
             .args(args)
@@ -126,7 +149,7 @@ impl World {
         for (key, value) in env {
             command.env(key, value);
         }
-        command.output().unwrap()
+        command
     }
 
     /// A Dokploy instance file for `url`, owner-only as keel requires.
@@ -1919,4 +1942,238 @@ async fn init_sets_the_orgs_ci_api_url() {
             .contains("--ci-api-url https://gateway.acme.dev/keel/api")),
         "{report}"
     );
+}
+
+fn database_json() -> Value {
+    json!({
+        "id": "db1", "name": "shop/production/pg", "dokployUrl": "https://dokploy.example.com/…/postgres/pg1",
+        "dokployId": "pg1", "host": "shop-pg-x1", "port": 5432, "databaseName": "shop",
+        "connectHost": null, "connectPort": null,
+        "admin": {"user": "postgres", "source": "dokploy", "checkedAt": "2026-11-01T10:00:00Z"},
+        "createdAt": "2026-11-01T10:00:00Z", "roleCount": 1
+    })
+}
+
+fn mongo_json() -> Value {
+    json!({
+        "id": "db2", "name": "eventos", "engine": "mongo", "dokployUrl": "https://dokploy.example.com/…/mongo/mg1",
+        "dokployId": "mg1", "host": "shop-mongo-x2", "port": 27017, "databaseName": "admin",
+        "connectHost": null, "connectPort": null, "admin": null, "createdAt": "2026-11-01T10:00:00Z", "roleCount": 0
+    })
+}
+
+fn role_json() -> Value {
+    json!({
+        "id": "r1", "roleName": "hooks", "grants": [{"database": "shop", "schema": "public", "level": "read"}],
+        "env": {"repo": "acme/app", "scope": "stg", "variable": "POSTGRES_DSN"},
+        "createdBy": "ana", "createdAt": "2026-11-01T10:00:00Z", "rotatedAt": null
+    })
+}
+
+async fn fake_database_keel() -> MockServer {
+    let keel = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/databases"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                json!({"enabled": true, "databases": [database_json(), mongo_json()]}),
+            ),
+        )
+        .mount(&keel)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/databases/db1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"enabled": true, "database": database_json(), "roles": [role_json()]}),
+        ))
+        .mount(&keel)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/databases/db1/admin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"user": "keel_admin", "superuser": false, "serverVersion": "17.2"}),
+        ))
+        .mount(&keel)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/databases/db1/roles"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "role": role_json(), "written": "acme/app · stg → POSTGRES_DSN (nueva)", "warnings": []
+        })))
+        .mount(&keel)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/databases/db2/roles"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "role": {"id": "r2", "roleName": "hooks", "grants": [{"database": "eventos", "schema": "", "level": "readwrite"}],
+                     "env": null, "createdBy": "ana", "createdAt": "2026-11-01T10:00:00Z", "rotatedAt": null},
+            "warnings": [], "password": "M0ngoPasswordFromKeel00000000000",
+            "dsn": "mongodb://hooks:M0ngoPasswordFromKeel00000000000@shop-mongo-x2:27017/eventos?authSource=admin"
+        })))
+        .mount(&keel)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/databases/db1/roles/hooks/rotate"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "role": role_json(), "warnings": [],
+            "password": "S3cretGeneratedByKeel000000000000",
+            "dsn": "postgres://hooks:S3cretGeneratedByKeel000000000000@shop-pg-x1:5432/shop",
+            "envError": "No se pudo escribir POSTGRES_DSN en acme/app · stg: Dokploy caído"
+        })))
+        .mount(&keel)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/databases/db1/roles/hooks"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(json!({"error": "Tu rol (maintainer) no permite revocar credenciales de bases de datos en keel."})),
+        )
+        .mount(&keel)
+        .await;
+    keel
+}
+
+#[tokio::test]
+async fn db_manages_database_credentials_through_keel() {
+    let keel = fake_database_keel().await;
+    let w = world(&keel.uri());
+
+    let list = w.keel(&w.outside, &["db", "list", "--json"]);
+    assert!(list.status.success(), "{}", stdout_of(&list));
+    assert_eq!(json_of(&list)["databases"][0]["name"], "shop/production/pg");
+
+    // By name (with slashes): the CLI sends the id.
+    let show = w.keel(&w.outside, &["db", "show", "shop/production/pg"]);
+    assert!(show.status.success(), "{}", stdout_of(&show));
+    let text = stdout_of(&show);
+    assert!(
+        text.contains("hooks")
+            && text.contains("shop.public:read")
+            && text.contains("POSTGRES_DSN"),
+        "{text}"
+    );
+
+    let list = stdout_of(&w.keel(&w.outside, &["db", "list"]));
+    assert!(
+        list.contains("MongoDB") && list.contains("Postgres"),
+        "{list}"
+    );
+
+    // MongoDB: an access is base:nivel, sent as the schema for keel to read as the database.
+    let mongo = w.keel(
+        &w.outside,
+        &[
+            "db",
+            "create",
+            "eventos",
+            "hooks",
+            "-a",
+            "eventos:readwrite",
+        ],
+    );
+    assert!(mongo.status.success(), "{}", stdout_of(&mongo));
+    assert!(
+        stdout_of(&mongo).contains("mongodb://hooks:"),
+        "{}",
+        stdout_of(&mongo)
+    );
+    let sent: Value =
+        serde_json::from_slice(&requests_to(&keel, "POST", "/databases/db2/roles").await[0].body)
+            .unwrap();
+    assert_eq!(
+        sent["grants"],
+        json!([{"schema": "eventos", "level": "readwrite"}])
+    );
+
+    let missing = w.keel(&w.outside, &["db", "show", "nope", "--json"]);
+    assert_eq!(missing.status.code(), Some(4));
+
+    // The admin password comes from stdin, never from argv.
+    let admin = w.keel_input(
+        &w.outside,
+        &[
+            "db",
+            "admin",
+            "db1",
+            "--user",
+            "keel_admin",
+            "--password-stdin",
+            "--json",
+        ],
+        "hunter2-admin\n",
+    );
+    assert!(admin.status.success(), "{}", stdout_of(&admin));
+    let sent: Value =
+        serde_json::from_slice(&requests_to(&keel, "PUT", "/databases/db1/admin").await[0].body)
+            .unwrap();
+    assert_eq!(
+        sent,
+        json!({"source": "manual", "user": "keel_admin", "password": "hunter2-admin"})
+    );
+    let no_password = w.keel(&w.outside, &["db", "admin", "db1", "--user", "keel_admin"]);
+    assert_eq!(
+        no_password.status.code(),
+        Some(32),
+        "{}",
+        stdout_of(&no_password)
+    );
+
+    // The scope's repo is this folder's.
+    let create = w.keel(
+        &w.repo,
+        &[
+            "db",
+            "create",
+            "shop/production/pg",
+            "hooks",
+            "-a",
+            "public:read",
+            "-a",
+            "shop.hooks:owner",
+            "-s",
+            "stg",
+            "--json",
+        ],
+    );
+    assert!(create.status.success(), "{}", stdout_of(&create));
+    assert!(json_of(&create)["password"].is_null());
+    let sent: Value =
+        serde_json::from_slice(&requests_to(&keel, "POST", "/databases/db1/roles").await[0].body)
+            .unwrap();
+    assert_eq!(
+        sent,
+        json!({
+            "roleName": "hooks",
+            "grants": [{"schema": "public", "level": "read"}, {"database": "shop", "schema": "hooks", "level": "owner"}],
+            "repo": "acme/app", "scope": "stg"
+        })
+    );
+    let bad = w.keel(
+        &w.outside,
+        &["db", "create", "db1", "x", "-a", "public:write"],
+    );
+    assert_eq!(bad.status.code(), Some(2), "{}", stdout_of(&bad));
+
+    // Without a terminal, rotating needs -y; the password is shown once.
+    let unconfirmed = w.keel(&w.outside, &["db", "rotate", "db1", "hooks"]);
+    assert_eq!(unconfirmed.status.code(), Some(32));
+    assert!(
+        requests_to(&keel, "POST", "/databases/db1/roles/hooks/rotate")
+            .await
+            .is_empty()
+    );
+    let rotate = w.keel(&w.outside, &["db", "rotate", "db1", "hooks", "-y"]);
+    assert!(rotate.status.success(), "{}", stdout_of(&rotate));
+    let text = stdout_of(&rotate);
+    assert!(
+        text.contains("postgres://hooks:S3cretGeneratedByKeel") && text.contains("Dokploy caído"),
+        "{text}"
+    );
+
+    let revoke = w.keel(
+        &w.outside,
+        &["db", "revoke", "db1", "hooks", "-y", "--json"],
+    );
+    assert_eq!(revoke.status.code(), Some(33));
+    assert_eq!(json_of(&revoke)["error"]["kind"], "forbidden");
 }

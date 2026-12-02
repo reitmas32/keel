@@ -84,7 +84,7 @@ const DEFAULT_LIST_LIMIT = 20;
 const MAX_LIST_LIMIT = 200;
 const MIN_ID_PREFIX = 4;
 
-async function parseBody<T extends z.ZodType>(request: Request, schema: T): Promise<z.infer<T>> {
+export async function parseBody<T extends z.ZodType>(request: Request, schema: T): Promise<z.infer<T>> {
   let json: unknown;
   try {
     json = await request.json();
@@ -243,7 +243,7 @@ const audit = (
 const repoOf = (owner: string, name: string) => normalizeRepo(`${owner}/${name}`);
 
 /** Like `handle`, for the routes that need the caller's API token (all but /health and /ci-result). */
-function authed(ctx: AppContext, request: Request, fn: (caller: Caller) => Promise<Response> | Response) {
+export function authed(ctx: AppContext, request: Request, fn: (caller: Caller) => Promise<Response> | Response) {
   return handle(async () => fn(await authenticate(ctx, request)));
 }
 

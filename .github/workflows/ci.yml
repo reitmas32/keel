@@ -23,8 +23,22 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      # The MongoDB database-project tests create and sign in as real users here (else they use an in-memory fake).
+      mongo:
+        image: mongo:7.0
+        env:
+          MONGO_INITDB_ROOT_USERNAME: mongo
+          MONGO_INITDB_ROOT_PASSWORD: mongo-test
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh -u mongo -p mongo-test --quiet --eval 'db.runCommand({ping:1}).ok'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     env:
       TEST_POSTGRES_DSN: postgres://keel:keel@localhost:5432/keel_test
+      TEST_MONGO_URL: mongodb://mongo:mongo-test@localhost:27017
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6

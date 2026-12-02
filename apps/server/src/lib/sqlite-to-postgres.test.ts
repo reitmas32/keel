@@ -67,6 +67,40 @@ describe.runIf(TEST_DB_ENGINE === "postgres")("scripts/sqlite-to-postgres.mjs", 
     );
     await source.recordAudit({ actor: "ci", action: "ci.result", details: { tag: "v1" } }, now);
     await source.lockScope({ scopeId: scope.id, reason: "release", lockedBy: "rafa" }, now);
+    // A database project with (already encrypted) admin credentials and a managed role, copied as they are.
+    const database = await source.createDatabase(
+      {
+        name: "Konectus dev",
+        dokployUrl: "https://d/services/postgres/pg1",
+        dokployId: "pg1",
+        engine: "postgres",
+        host: "dev-db",
+        port: 5432,
+        databaseName: "konectus",
+        connectHost: "100.64.0.7",
+        connectPort: 5433,
+      },
+      now,
+    );
+    await source.setDatabaseAdmin(database.id, {
+      user: "postgres",
+      secret: "v1:k1:a:b:c",
+      source: "dokploy",
+      checkedAt: now,
+    });
+    await source.createDatabaseRole(
+      {
+        id: "role1",
+        databaseId: database.id,
+        roleName: "webhooks",
+        grants: [{ database: "konectus", schema: "webhooks", level: "owner" }],
+        scopeId: scope.id,
+        envVariable: "POSTGRES_DSN",
+        createdBy: "Rafa",
+        secret: "v1:k1:d:e:f",
+      },
+      now,
+    );
     await sqliteDb.close();
 
     const { db } = await openTestDb();
@@ -85,6 +119,8 @@ describe.runIf(TEST_DB_ENGINE === "postgres")("scripts/sqlite-to-postgres.mjs", 
       { table: "audit_log", rows: 2 },
       { table: "notification_channels", rows: 0 },
       { table: "freeze_windows", rows: 0 },
+      { table: "databases", rows: 1 },
+      { table: "database_roles", rows: 1 },
     ]);
 
     const before = new Store(openSqliteDb(path));
@@ -108,6 +144,10 @@ describe.runIf(TEST_DB_ENGINE === "postgres")("scripts/sqlite-to-postgres.mjs", 
     expect((await after.listAudit())[0]?.actor).toBe("x");
     expect(await after.getScopeLock(scope.id)).toEqual(await before.getScopeLock(scope.id));
     expect(await after.getCiTokenHash(app.id)).toBe("hash");
+    expect(await after.listDatabases()).toEqual(await before.listDatabases());
+    expect(await after.getDatabaseAdminSecret(database.id)).toBe("v1:k1:a:b:c");
+    expect(await after.listDatabaseRoles(database.id)).toEqual(await before.listDatabaseRoles(database.id));
+    expect(await after.getDatabaseRoleSecret("role1")).toBe("v1:k1:d:e:f");
 
     await expect(copy(db, path)).rejects.toThrow(/ya tiene datos de keel: apps \(1\).*--force/);
     expect(await copy(db, path, true)).toContainEqual({ table: "deploys", rows: 2 });
@@ -166,6 +206,8 @@ describe.runIf(TEST_DB_ENGINE === "postgres")("scripts/sqlite-to-postgres.mjs", 
       { table: "audit_log", rows: 2 },
       { table: "notification_channels", rows: 0 },
       { table: "freeze_windows", rows: 0 },
+      { table: "databases", rows: 0 },
+      { table: "database_roles", rows: 0 },
     ]);
     await expectV060Data(new Store(db));
 

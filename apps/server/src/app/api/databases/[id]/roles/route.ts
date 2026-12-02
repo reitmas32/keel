@@ -1,0 +1,11 @@
+import { getContext } from "@/lib/context";
+import { databaseHandlers } from "@/lib/database-api";
+import { withRequestLog } from "@/lib/request-log";
+
+export const dynamic = "force-dynamic";
+
+async function handlePOST(request: Request, { params }: { params: Promise<{ id: string }> }) {
+  return databaseHandlers.createRole(await getContext(), request, (await params).id);
+}
+
+export const POST = withRequestLog(handlePOST);

@@ -411,7 +411,8 @@ svg.icon {
   margin-bottom: 1.5rem;
 }
 
-.page-header h1 {
+.page-header h1,
+.page-header h2 {
   font-size: 1.5rem;
   font-weight: 600;
   letter-spacing: -0.025em;
@@ -912,6 +913,7 @@ a.badge:hover {
   font-size: 0.8125rem;
   background: hsl(var(--background));
   border: 1px solid hsl(var(--border));
+  overflow-wrap: anywhere;
 }
 
 /* ---------- dialog ---------- */
@@ -1124,7 +1126,8 @@ a.badge:hover {
     padding: 1rem 1rem 3rem;
   }
 
-  .page-header h1 {
+  .page-header h1,
+  .page-header h2 {
     font-size: 1.25rem;
   }
 
@@ -1554,12 +1557,29 @@ input[type="checkbox"]:focus-visible {
   grid-column: span 8;
 }
 
+.form-grid > .span-1 {
+  grid-column: span 1;
+}
+
+.form-grid > .span-5 {
+  grid-column: span 5;
+}
+
+.form-grid > .span-7 {
+  grid-column: span 7;
+}
+
 @media (max-width: 900px) {
   .form-grid > .span-3,
-  .form-grid > .span-4 {
+  .form-grid > .span-4,
+  .form-grid > .span-5 {
     grid-column: span 6;
   }
+  .form-grid > .span-1 {
+    grid-column: span 12;
+  }
   .form-grid > .span-6,
+  .form-grid > .span-7,
   .form-grid > .span-8 {
     grid-column: span 12;
   }
@@ -1567,9 +1587,17 @@ input[type="checkbox"]:focus-visible {
 
 @media (max-width: 560px) {
   .form-grid > .span-3,
-  .form-grid > .span-4 {
+  .form-grid > .span-4,
+  .form-grid > .span-5 {
     grid-column: span 12;
   }
+}
+
+fieldset.form-stack {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
 }
 
 .field-hint {

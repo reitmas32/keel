@@ -315,6 +315,45 @@ export const POSTGRES_MIGRATIONS = [
     name: "mensaje personalizado por canal",
     statements: [`ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS template ${TEXT}`],
   },
+  {
+    version: 10,
+    name: "proyectos de base de datos y sus roles",
+    statements: [
+      // engine: postgres or mongo. host/port: the service's internal address (for DSNs); connect_*: where keel connects, when it differs.
+      // admin_secret and database_roles.secret are AES-256-GCM (KEEL_SECRETS_KEY), never plaintext.
+      `CREATE TABLE IF NOT EXISTS databases (
+        id               ${TEXT} PRIMARY KEY,
+        name             ${TEXT} NOT NULL,
+        dokploy_url      ${TEXT} NOT NULL,
+        dokploy_id       ${TEXT} NOT NULL UNIQUE,
+        engine           ${TEXT} NOT NULL DEFAULT 'postgres',
+        host             ${TEXT} NOT NULL,
+        port             INTEGER NOT NULL,
+        database_name    ${TEXT} NOT NULL,
+        connect_host     ${TEXT},
+        connect_port     INTEGER,
+        admin_user       ${TEXT},
+        admin_secret     ${TEXT},
+        admin_source     ${TEXT},
+        admin_checked_at ${TEXT},
+        created_at       ${TEXT} NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS database_roles (
+        id           ${TEXT} PRIMARY KEY,
+        database_id  ${TEXT} NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
+        role_name    ${TEXT} NOT NULL,
+        secret       ${TEXT} NOT NULL,
+        grants       ${TEXT} NOT NULL,
+        scope_id     ${TEXT} REFERENCES scopes(id) ON DELETE SET NULL,
+        env_variable ${TEXT},
+        created_by   ${TEXT},
+        created_at   ${TEXT} NOT NULL,
+        rotated_at   ${TEXT},
+        UNIQUE (database_id, role_name)
+      )`,
+      "CREATE INDEX IF NOT EXISTS database_roles_database ON database_roles (database_id)",
+    ],
+  },
 ];
 
 /**
@@ -345,6 +384,8 @@ export const TABLES = [
   "audit_log",
   "notification_channels",
   "freeze_windows",
+  "databases",
+  "database_roles",
 ];
 
 /**

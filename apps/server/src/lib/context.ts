@@ -1,10 +1,14 @@
 import { type AccountsClient, accountsConfig, HttpAccountsClient } from "./accounts";
+import { reencryptDatabaseSecrets } from "./databases";
 import { openDb } from "./db";
 import { type DokployClient, HttpDokployClient } from "./dokploy";
 import { type Env, loadEnv } from "./env";
 import { errorFields, logger } from "./log";
+import { type MongoConnector, nodeMongoConnector } from "./mongo-admin";
 import { type Notifier, WebhookNotifier } from "./notify";
 import { tracedFetch } from "./outbound";
+import { nodePgConnector, type PgConnector } from "./pg-admin";
+import { Keyring } from "./secrets";
 import { Store } from "./store";
 import { DeployWorker } from "./worker";
 
@@ -16,6 +20,11 @@ export interface AppContext {
   notifier: Notifier;
   /** Null unless ACCOUNTS_URL, ACCOUNTS_PUBLISHABLE_KEY and ACCOUNTS_APP_ID are set. */
   accounts: AccountsClient | null;
+  /** Null without KEEL_SECRETS_KEY: database projects are off. */
+  keyring: Keyring | null;
+  /** Opens connections to the Postgres of database projects. */
+  pg: PgConnector;
+  mongo: MongoConnector;
   now: () => Date;
 }
 
@@ -42,7 +51,27 @@ async function createContext(): Promise<AppContext> {
   });
   const accountsSettings = accountsConfig(env);
   const accounts = accountsSettings ? new HttpAccountsClient(accountsSettings, tracedFetch("accounts")) : null;
-  return { env, store, dokploy, worker, notifier, accounts, now: () => new Date() };
+  const keyring = Keyring.fromEnv(env.KEEL_SECRETS_KEY);
+  if (keyring) {
+    // After a key rotation (a new key first in KEEL_SECRETS_KEY), move what the old keys encrypted to the new one.
+    const reencrypted = await reencryptDatabaseSecrets(store, keyring).catch((error) => {
+      logger.error("secrets.reencrypt_failed", errorFields(error));
+      return 0;
+    });
+    if (reencrypted > 0) logger.info("secrets.reencrypted", { count: reencrypted, keyId: keyring.primaryId });
+  }
+  return {
+    env,
+    store,
+    dokploy,
+    worker,
+    notifier,
+    accounts,
+    keyring,
+    pg: nodePgConnector,
+    mongo: nodeMongoConnector,
+    now: () => new Date(),
+  };
 }
 
 export function getContext(): Promise<AppContext> {
