@@ -5,8 +5,8 @@ import { ENGINE_LABELS } from "@/lib/dokploy";
 import { SECRETS_KEY_MISSING } from "@/lib/secrets";
 import { IconDatabase } from "../icons";
 import { requireMember, viewerIsAdmin } from "../session";
-import { Card, EmptyState, Page, PageHeader, StatusBadge, When } from "../ui";
-import { LinkDatabaseForm } from "./components";
+import { EmptyState, Page, PageHeader, StatusBadge, When } from "../ui";
+import { LinkDatabaseDialog } from "./components";
 
 export default async function DatabasesPage() {
   const viewer = await requireMember();
@@ -20,6 +20,7 @@ export default async function DatabasesPage() {
       <PageHeader
         title="Bases de datos"
         description="Postgres y MongoDB de Dokploy cuyos usuarios gestiona keel: crea credenciales con acceso por schema (o por base, en MongoDB), las escribe en el env de un scope sin mostrarlas, las rota y las revoca."
+        actions={admin && keyring ? <LinkDatabaseDialog /> : undefined}
       />
 
       {!keyring && (databases.length > 0 || admin) && (
@@ -84,14 +85,8 @@ export default async function DatabasesPage() {
         </div>
       ) : (
         <EmptyState icon={<IconDatabase />} title="Todavía no hay bases de datos vinculadas">
-          {admin ? "Vincula la primera abajo." : "Un admin de keel puede vincularlas."}
+          {admin ? "Vincula la primera con «Vincular base de datos»." : "Un admin de keel puede vincularlas."}
         </EmptyState>
-      )}
-
-      {admin && keyring && (
-        <Card title="Vincular base de datos" description="Un Postgres o MongoDB de Dokploy, por su URL o id.">
-          <LinkDatabaseForm />
-        </Card>
       )}
     </Page>
   );
