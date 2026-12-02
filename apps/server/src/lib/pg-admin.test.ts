@@ -106,7 +106,7 @@ describe("pg-admin helpers", () => {
     expect(() => validateRoleName("pg_monitor")).toThrow(/reservado/);
     expect(() => validateRoleName("keel", "keel")).toThrow(/reservado/);
     expect(buildDsn({ user: "svc", password: "a/b@c", host: "db-x1", port: 5432, database: "konectus" })).toBe(
-      "postgres://svc:a%2Fb%40c@db-x1:5432/konectus",
+      "postgresql://svc:a%2Fb%40c@db-x1:5432/konectus",
     );
   });
 });

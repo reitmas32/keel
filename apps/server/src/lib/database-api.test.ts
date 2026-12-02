@@ -101,7 +101,7 @@ describe("/api/databases", () => {
       password: expect.stringMatching(/^[A-Za-z0-9]{32}$/),
       envError: expect.any(String),
     });
-    expect(String(rotated.dsn)).toContain(`postgres://${ROLE}:`);
+    expect(String(rotated.dsn)).toContain(`postgresql://${ROLE}:`);
 
     const shown = await json(await h.get(ctx, req("GET", admin), "pagos"));
     expect(shown.roles).toEqual([expect.objectContaining({ roleName: ROLE, rotatedAt: expect.any(String) })]);
