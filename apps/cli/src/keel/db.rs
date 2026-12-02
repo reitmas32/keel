@@ -228,9 +228,20 @@ pub fn plan_catalog(
                 json!({"schema": schema, "level": "owner", "existing": true, "createSchemas": true}),
             );
         }
-        for schema in strings(&entry["schemas"], "schemas", &role)? {
+        // "deletes": schemas of "schemas" where it may also DELETE (readwrite instead of write).
+        let deletes = strings(&entry["deletes"], "deletes", &role)?;
+        let schemas = strings(&entry["schemas"], "schemas", &role)?;
+        if let Some(stray) = deletes.iter().find(|d| !schemas.contains(d)) {
+            return Err(format!("{role}: deletes.{stray} no está en schemas"));
+        }
+        for schema in schemas {
             take(&schema)?;
-            grants.push(json!({"schema": schema, "level": "write"}));
+            let level = if deletes.contains(&schema) {
+                "readwrite"
+            } else {
+                "write"
+            };
+            grants.push(json!({"schema": schema, "level": level}));
         }
         match &entry["reads"] {
             Value::Null => {}
@@ -276,6 +287,7 @@ fn planned_grants_label(grants: &[Value]) -> String {
             let level = match str_of(g, "level") {
                 "owner" => "dueño",
                 "write" => "sin borrar",
+                "readwrite" => "con borrado",
                 "read" => "lectura",
                 other => other,
             };
@@ -1318,6 +1330,31 @@ mod tests {
         assert_eq!(
             parse_access("hooks:owner").unwrap().to_json(),
             json!({"schema": "hooks", "level": "owner"})
+        );
+    }
+
+    #[test]
+    fn plans_deletes_as_readwrite() {
+        let catalog = json!({"roles": [
+            {"role": "konectus_api", "service": "konectus-api", "schemas": ["public", "core"], "deletes": ["public"]}
+        ]});
+        let plan = plan_catalog(&catalog, "konectus-io", &[], &[]).unwrap();
+        assert_eq!(
+            plan[0].grants,
+            vec![
+                json!({"schema": "public", "level": "readwrite"}),
+                json!({"schema": "core", "level": "write"}),
+            ]
+        );
+        assert_eq!(
+            planned_grants_label(&plan[0].grants),
+            "public(con borrado), core(sin borrar)"
+        );
+        let bad = json!({"roles": [{"role": "x", "schemas": ["core"], "deletes": ["public"]}]});
+        assert!(
+            plan_catalog(&bad, "konectus-io", &[], &[])
+                .unwrap_err()
+                .contains("deletes.public")
         );
     }
 
