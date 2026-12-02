@@ -223,7 +223,10 @@ pub fn plan_catalog(
         let mut grants = Vec::new();
         for schema in strings(&entry["owns"], "owns", &role)? {
             take(&schema)?;
-            grants.push(json!({"schema": schema, "level": "owner", "existing": true}));
+            // Like `make create-roles`, an owner also gets CREATE on the database.
+            grants.push(
+                json!({"schema": schema, "level": "owner", "existing": true, "createSchemas": true}),
+            );
         }
         for schema in strings(&entry["schemas"], "schemas", &role)? {
             take(&schema)?;
@@ -245,6 +248,11 @@ pub fn plan_catalog(
         }
         if grants.is_empty() {
             return Err(format!("{role}: no tiene schemas, owns ni reads"));
+        }
+        // "create_schemas": CREATE on the database, for services that run CREATE SCHEMA IF NOT EXISTS at startup.
+        // keel grants it once per database, so one grant carrying it is enough.
+        if entry["create_schemas"] == json!(true) {
+            grants[0]["createSchemas"] = json!(true);
         }
         out.push(PlannedRole {
             role,
@@ -1317,7 +1325,7 @@ mod tests {
     fn plans_a_roles_catalog() {
         let catalog = json!({"roles": [
             {"role": "ai_api", "service": "ai-api", "env": "POSTGRES_DSN", "owns": ["ai"]},
-            {"role": "connector_email", "service": "email-connector", "env": "POSTGRESQL_DSN", "schemas": ["connectors"]},
+            {"role": "connector_email", "service": "email-connector", "env": "POSTGRESQL_DSN", "schemas": ["connectors"], "create_schemas": true},
             {"role": "payments_api", "service": "payments-api", "schemas": ["payments"],
              "reads": {"public": ["organizations", "auth_user"]}}
         ]});
@@ -1330,9 +1338,15 @@ mod tests {
         assert_eq!(plan[0].repo, "konectus-io/ai-api");
         assert_eq!(
             plan[0].grants,
-            vec![json!({"schema": "ai", "level": "owner", "existing": true})]
+            vec![
+                json!({"schema": "ai", "level": "owner", "existing": true, "createSchemas": true})
+            ]
         );
         assert_eq!(plan[1].repo, "konectus-io/connector-email");
+        assert_eq!(
+            plan[1].grants,
+            vec![json!({"schema": "connectors", "level": "write", "createSchemas": true})]
+        );
         assert_eq!(plan[1].env, "POSTGRESQL_DSN");
         assert_eq!(plan[2].env, "POSTGRES_DSN");
         assert_eq!(

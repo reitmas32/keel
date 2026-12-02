@@ -144,6 +144,7 @@ export function ConfirmButton({
   variant = "destructive",
   size = "sm",
   disabled = false,
+  label,
 }: {
   message: ReactNode;
   children: ReactNode;
@@ -153,16 +154,20 @@ export function ConfirmButton({
   variant?: "destructive" | "outline";
   size?: "sm" | "md";
   disabled?: boolean;
+  /** An icon-only trigger: its accessible name and tooltip. */
+  label?: string;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const id = useId();
-  const sizeClass = size === "sm" ? " btn-sm" : "";
+  const sizeClass = (size === "sm" ? " btn-sm" : "") + (label ? " btn-icon" : "");
   return (
     <>
       <button
         type="button"
         className={`btn btn-${variant}${sizeClass}`}
         disabled={disabled}
+        aria-label={label}
+        title={label}
         onClick={() => dialog.current?.showModal()}
       >
         {children}

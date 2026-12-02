@@ -2095,7 +2095,7 @@ async fn db_apply_creates_the_roles_of_a_catalog() {
         sent,
         vec![
             json!({"roleName": "ai_api", "adopt": true, "repo": "acme/ai-api", "scope": "dev", "envVariable": "POSTGRES_DSN",
-                   "grants": [{"schema": "ai", "level": "owner", "existing": true}]}),
+                   "grants": [{"schema": "ai", "level": "owner", "existing": true, "createSchemas": true}]}),
             json!({"roleName": "payments_api", "adopt": true, "repo": "acme/payments-api", "scope": "dev", "envVariable": "DATABASE_URL",
                    "grants": [{"schema": "payments", "level": "write"},
                               {"schema": "public", "level": "read", "tables": ["organizations"]}]}),

@@ -108,57 +108,95 @@ export function SecretResult({ state }: { state: DatabaseFormState }) {
   );
 }
 
-export function LinkDatabaseForm() {
+/** «Vincular base de datos»: a button (top right of the list) that opens the form in a dialog. On success it goes to the new database. */
+export function LinkDatabaseDialog() {
   const [state, action, pending] = useActionState<DatabaseFormState, FormData>(linkDatabaseAction, {});
+  const dialog = useRef<HTMLDialogElement>(null);
+  useBackdropClose(dialog);
+  const uid = useId();
   return (
     <>
-      <form action={action} className="form-stack">
-        <div className="field">
-          <label className="label" htmlFor="db-dokploy">
-            URL o id del Postgres o MongoDB en Dokploy
-          </label>
-          <input
-            id="db-dokploy"
-            className="input"
-            name="dokploy"
-            required
-            placeholder="https://dokploy…/services/postgres/… o …/services/mongo/…"
-          />
-        </div>
-        <div className="field">
-          <label className="label" htmlFor="db-name">
-            Nombre <span className="muted">(opcional)</span>
-          </label>
-          <input id="db-name" className="input" name="name" placeholder="Konectus dev" />
-        </div>
-        <details>
-          <summary className="hint">¿keel corre en otro servidor que la base?</summary>
-          <div className="form-stack">
-            <p className="hint">
-              keel se conecta por la red interna de Dokploy, que solo alcanza bases del mismo servidor. Si la base está
-              en otro (p.ej. keel en OPS y la base en DEV 1), pon una dirección que keel sí alcance: su IP de Tailscale
-              y el puerto publicado de la base.
-            </p>
-            <div className="field">
-              <label className="label" htmlFor="db-connect-host">
-                Host de conexión
-              </label>
-              <input id="db-connect-host" className="input" name="connectHost" placeholder="100.64.0.7" />
+      <button type="button" className="btn" onClick={() => dialog.current?.showModal()}>
+        <IconPlus />
+        Vincular base de datos
+      </button>
+      <dialog ref={dialog} className="dialog modal-md" aria-labelledby={`${uid}-title`}>
+        <form action={action} className="drawer-form">
+          <div className="drawer-head">
+            <div>
+              <h2 className="dialog-title" id={`${uid}-title`}>
+                Vincular base de datos
+              </h2>
+              <p className="hint">Un Postgres o MongoDB de Dokploy, por su URL o id.</p>
             </div>
-            <div className="field">
-              <label className="label" htmlFor="db-connect-port">
-                Puerto
-              </label>
-              <input id="db-connect-port" className="input" name="connectPort" inputMode="numeric" placeholder="5432" />
-            </div>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm drawer-close"
+              aria-label="Cerrar"
+              onClick={() => dialog.current?.close()}
+            >
+              ✕
+            </button>
           </div>
-        </details>
-        <button type="submit" className="btn" disabled={pending}>
-          <IconPlus />
-          {pending ? "Vinculando…" : "Vincular base de datos"}
-        </button>
-      </form>
-      <FormError error={state.error} />
+          <div className="drawer-body form-stack">
+            <div className="field">
+              <label className="label" htmlFor={`${uid}-dokploy`}>
+                URL o id del Postgres o MongoDB en Dokploy
+              </label>
+              <input
+                id={`${uid}-dokploy`}
+                className="input"
+                name="dokploy"
+                required
+                placeholder="https://dokploy…/services/postgres/… o …/services/mongo/…"
+              />
+            </div>
+            <div className="field">
+              <label className="label" htmlFor={`${uid}-name`}>
+                Nombre <span className="muted">(opcional)</span>
+              </label>
+              <input id={`${uid}-name`} className="input" name="name" placeholder="Konectus dev" />
+            </div>
+            <details>
+              <summary className="hint">¿keel corre en otro servidor que la base?</summary>
+              <div className="form-stack">
+                <p className="hint">
+                  keel se conecta por la red interna de Dokploy, que solo alcanza bases del mismo servidor. Si la base
+                  está en otro (p.ej. keel en OPS y la base en DEV 1), pon una dirección que keel sí alcance: su IP de
+                  Tailscale y el puerto publicado de la base.
+                </p>
+                <div className="field">
+                  <label className="label" htmlFor={`${uid}-connect-host`}>
+                    Host de conexión
+                  </label>
+                  <input id={`${uid}-connect-host`} className="input" name="connectHost" placeholder="100.64.0.7" />
+                </div>
+                <div className="field">
+                  <label className="label" htmlFor={`${uid}-connect-port`}>
+                    Puerto
+                  </label>
+                  <input
+                    id={`${uid}-connect-port`}
+                    className="input"
+                    name="connectPort"
+                    inputMode="numeric"
+                    placeholder="5432"
+                  />
+                </div>
+              </div>
+            </details>
+            <FormError error={state.error} />
+          </div>
+          <div className="drawer-foot">
+            <button type="button" className="btn btn-outline" onClick={() => dialog.current?.close()}>
+              Cancelar
+            </button>
+            <button type="submit" className="btn" disabled={pending}>
+              {pending ? "Vinculando…" : "Vincular"}
+            </button>
+          </div>
+        </form>
+      </dialog>
     </>
   );
 }
@@ -836,14 +874,15 @@ function EditAccessDialog({
     <>
       <button
         type="button"
-        className="btn btn-outline btn-sm"
+        className="btn btn-outline btn-sm btn-icon"
+        aria-label="Editar accesos"
+        title="Editar accesos"
         onClick={() => {
           setRows(initial());
           dialog.current?.showModal();
         }}
       >
         <IconPencil />
-        Accesos
       </button>
       {state.ok &&
         slot &&
@@ -976,9 +1015,9 @@ export function ManagedRoleRow({
                     : "La actual deja de funcionar ya. keel te muestra la nueva una sola vez."
                 }
                 confirmLabel="Rotar"
+                label={rotating ? "Rotando…" : "Rotar contraseña"}
               >
                 <IconRefresh />
-                {rotating ? "Rotando…" : "Rotar"}
               </ConfirmButton>
             </form>
             <form action={revoke}>
@@ -992,9 +1031,9 @@ export function ManagedRoleRow({
                     : "keel le quita todos los permisos y borra el rol en Postgres (REVOKE + DROP ROLE). Lo que el rol era dueño (sus schemas y datos) pasa al admin; no se borra. El DSN que quede en un env deja de funcionar."
                 }
                 confirmLabel="Revocar"
+                label={revoking ? "Revocando…" : "Revocar"}
               >
                 <IconTrash />
-                {revoking ? "Revocando…" : "Revocar"}
               </ConfirmButton>
             </form>
           </div>
