@@ -353,6 +353,30 @@ describe("pg-admin against Postgres", () => {
     }
   });
 
+  it("lets a role create schemas when asked (CREATE on the database), and takes it back", async () => {
+    const role = `mk_${suffix}`;
+    const db = admin.database;
+    const grant = { database: db, schema: SCHEMA, level: "write" as const };
+    await createRole(connector, admin, {
+      role,
+      password: generatePassword(),
+      grants: [{ ...grant, createSchemas: true }],
+    });
+    try {
+      const can = () => privilege("SELECT has_database_privilege($1, current_database(), 'CREATE') AS ok", [role]);
+      expect(await can()).toBe(true);
+      await updateRoleGrants(connector, admin, role, {
+        remove: [{ ...grant, createSchemas: true }],
+        add: [grant],
+        keep: [],
+      });
+      expect(await can()).toBe(false);
+      expect(await privilege(`SELECT has_table_privilege($1, '${SCHEMA}.items', 'INSERT') AS ok`, [role])).toBe(true);
+    } finally {
+      await dropRole(connector, admin, role, [db]).catch(() => {});
+    }
+  });
+
   it("explains a Postgres keel can't reach", async () => {
     if (!DSN) return;
     await expect(checkAdmin(nodePgConnector, { ...admin, host: "127.0.0.1", port: 1 })).rejects.toThrow(

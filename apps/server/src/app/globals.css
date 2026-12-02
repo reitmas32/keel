@@ -2763,3 +2763,21 @@ button.template-var:hover {
 .dialog.modal-lg .cred-footer {
   padding-top: 1rem;
 }
+
+.grant-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+  font-size: 0.8125rem;
+  cursor: pointer;
+}
+.grant-check input {
+  margin-top: 0.2rem;
+}
+.grant-check small {
+  display: block;
+  color: hsl(var(--muted-foreground));
+  font-size: 0.75rem;
+  line-height: 1.4;
+}

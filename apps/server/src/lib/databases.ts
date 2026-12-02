@@ -374,7 +374,14 @@ export async function browseDatabaseAs(deps: DatabaseDeps, p: Principal, databas
 
 export interface NewRoleInput {
   roleName: string;
-  grants: { database: string; schema: string; level: string; tables?: string[]; existing?: boolean }[];
+  grants: {
+    database: string;
+    schema: string;
+    level: string;
+    tables?: string[];
+    existing?: boolean;
+    createSchemas?: boolean;
+  }[];
   /** Postgres: take the role if it already exists (new password, these grants added) instead of refusing. */
   adopt?: boolean;
   /** Writes the DSN to this scope's env instead of showing the password. */
@@ -405,7 +412,8 @@ function parseGrants(raw: NewRoleInput["grants"], engine: DatabaseEngine): Datab
     if (engine === "mongo") {
       if (g.schema.trim()) throw new ApiError(400, "En MongoDB un acceso es una base, sin schema.");
       if (level === "write") throw new ApiError(400, "En MongoDB los niveles son read, readwrite u owner.");
-      if (tables.length || g.existing) throw new ApiError(400, "En MongoDB un acceso es una base entera.");
+      if (tables.length || g.existing || g.createSchemas)
+        throw new ApiError(400, "En MongoDB un acceso es una base entera.");
       const database = validateMongoDatabase(g.database);
       if (seen.has(database)) throw new ApiError(400, `${database} aparece dos veces.`);
       seen.add(database);
@@ -429,6 +437,7 @@ function parseGrants(raw: NewRoleInput["grants"], engine: DatabaseEngine): Datab
       level,
       ...(tables.length > 0 && { tables }),
       ...(existing && { existing: true }),
+      ...(g.createSchemas === true && { createSchemas: true }),
     });
   }
   if (grants.length === 0) throw new ApiError(400, "Elige al menos un acceso para la credencial.");
@@ -573,6 +582,7 @@ const grantKey = (g: DatabaseGrant) => `${g.database}\u0000${g.schema}`;
 const sameGrant = (a: DatabaseGrant, b: DatabaseGrant) =>
   a.level === b.level &&
   Boolean(a.existing) === Boolean(b.existing) &&
+  Boolean(a.createSchemas) === Boolean(b.createSchemas) &&
   JSON.stringify([...(a.tables ?? [])].sort()) === JSON.stringify([...(b.tables ?? [])].sort());
 
 /**

@@ -23,6 +23,8 @@ pub struct Access {
     pub database: Option<String>,
     pub schema: String,
     pub level: String,
+    /// `+create`: also CREATE on the database, so it can create schemas (Postgres).
+    pub create_schemas: bool,
 }
 
 impl Access {
@@ -30,6 +32,9 @@ impl Access {
         let mut grant = json!({"schema": self.schema, "level": self.level});
         if let Some(database) = &self.database {
             grant["database"] = json!(database);
+        }
+        if self.create_schemas {
+            grant["createSchemas"] = json!(true);
         }
         grant
     }
@@ -40,6 +45,10 @@ pub fn parse_access(raw: &str) -> std::result::Result<Access, String> {
         .rsplit_once(':')
         .ok_or_else(|| format!("{raw}: usa [base.]schema:nivel, p. ej. public:read"))?;
     let level = level.trim().to_lowercase();
+    let (level, create_schemas) = match level.strip_suffix("+create") {
+        Some(l) => (l.to_owned(), true),
+        None => (level, false),
+    };
     if !LEVELS.contains(&level.as_str()) {
         return Err(format!(
             "{raw}: el nivel es read, write, readwrite u owner (no {level})"
@@ -56,6 +65,7 @@ pub fn parse_access(raw: &str) -> std::result::Result<Access, String> {
         database,
         schema,
         level,
+        create_schemas,
     })
 }
 
@@ -795,7 +805,16 @@ fn grants_label(grants: &Value) -> String {
         .map(|g| match str_of(g, "schema") {
             // MongoDB: an access is a database.
             "" => format!("{}:{}", str_of(g, "database"), str_of(g, "level")),
-            schema => format!("{}.{schema}:{}", str_of(g, "database"), str_of(g, "level")),
+            schema => format!(
+                "{}.{schema}:{}{}",
+                str_of(g, "database"),
+                str_of(g, "level"),
+                if g["createSchemas"] == json!(true) {
+                    "+create"
+                } else {
+                    ""
+                }
+            ),
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -987,6 +1006,7 @@ async fn pick_access(db: &Db, id: &str, mongo: bool) -> Result<Vec<Access>> {
                 database: Some(database),
                 schema: String::new(),
                 level,
+                create_schemas: false,
             });
             if !ui::confirm("¿Agregar otra base?")? {
                 return Ok(access);
@@ -1027,6 +1047,7 @@ async fn pick_access(db: &Db, id: &str, mongo: bool) -> Result<Vec<Access>> {
             database: Some(database.clone()),
             schema,
             level,
+            create_schemas: false,
         });
         if !ui::confirm("¿Agregar otro acceso?")? {
             return Ok(access);
@@ -1127,6 +1148,9 @@ pub fn edit_grants(
             (database, a.schema.clone())
         };
         let mut grant = json!({"database": database, "schema": schema, "level": a.level});
+        if a.create_schemas && !mongo {
+            grant["createSchemas"] = json!(true);
+        }
         if let Some(existing) = grants
             .iter_mut()
             .find(|g| key(g) == (database.clone(), schema.clone()))
@@ -1258,7 +1282,8 @@ mod tests {
             Access {
                 database: None,
                 schema: "public".into(),
-                level: "read".into()
+                level: "read".into(),
+                create_schemas: false,
             }
         );
         assert_eq!(
@@ -1266,7 +1291,8 @@ mod tests {
             Access {
                 database: Some("konectus".into()),
                 schema: "pagos".into(),
-                level: "readwrite".into()
+                level: "readwrite".into(),
+                create_schemas: false,
             }
         );
         assert!(parse_access("public").unwrap_err().contains("schema:nivel"));
@@ -1348,7 +1374,7 @@ mod tests {
             &current,
             &[
                 parse_access("public:write").unwrap(),
-                parse_access("other.x:read").unwrap(),
+                parse_access("other.x:read+create").unwrap(),
             ],
             &["hooks".into()],
             "app",
@@ -1359,7 +1385,7 @@ mod tests {
             grants,
             vec![
                 json!({"database": "app", "schema": "public", "level": "write"}),
-                json!({"database": "other", "schema": "x", "level": "read"}),
+                json!({"database": "other", "schema": "x", "level": "read", "createSchemas": true}),
             ]
         );
         assert!(

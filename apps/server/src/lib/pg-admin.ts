@@ -75,6 +75,11 @@ export interface DatabaseGrant {
   level: AccessLevel;
   tables?: string[];
   existing?: boolean;
+  /**
+   * Also CREATE on the database: the role may create schemas there (it owns the ones it creates). For apps that run
+   * `CREATE SCHEMA IF NOT EXISTS` at startup, which Postgres checks against the database even when the schema exists.
+   */
+  createSchemas?: boolean;
 }
 
 /** Role and new schema names keel accepts: lowercase, so they never need quoting by whoever uses them. */
@@ -399,6 +404,9 @@ async function takeOverSchema(session: PgSession, role: string, schema: string):
   }
 }
 
+/** Databases where some grant asks for CREATE (to create schemas). */
+const creating = (grants: DatabaseGrant[]) => new Set(grants.filter((g) => g.createSchemas).map((g) => g.database));
+
 const byDatabase = (grants: DatabaseGrant[]) => {
   const groups = new Map<string, DatabaseGrant[]>();
   for (const g of grants) groups.set(g.database, [...(groups.get(g.database) ?? []), g]);
@@ -443,6 +451,9 @@ export async function createRole(
       for (const database of groups.keys()) {
         await session.query(`GRANT CONNECT ON DATABASE ${quoteIdent(database)} TO ${quoteIdent(role)}`);
       }
+      for (const database of creating(input.grants)) {
+        await session.query(`GRANT CREATE ON DATABASE ${quoteIdent(database)} TO ${quoteIdent(role)}`);
+      }
     });
     for (const [database, grants] of groups) {
       warnings.push(
@@ -486,11 +497,18 @@ export async function updateRoleGrants(
     );
   }
   const gone = [...removed.keys()].filter((d) => !reached.has(d));
-  if (gone.length > 0) {
+  const wants = creating([...change.keep, ...change.add]);
+  const had = creating([...change.keep, ...change.remove]);
+  const grantCreate = [...wants].filter((d) => !had.has(d));
+  const revokeCreate = [...had].filter((d) => !wants.has(d));
+  if (gone.length > 0 || grantCreate.length > 0 || revokeCreate.length > 0) {
     await withSession(connector, admin, async (session) => {
-      for (const database of gone) {
-        await session.query(`REVOKE CONNECT ON DATABASE ${quoteIdent(database)} FROM ${quoteIdent(role)}`);
-      }
+      const r = quoteIdent(role);
+      for (const database of grantCreate)
+        await session.query(`GRANT CREATE ON DATABASE ${quoteIdent(database)} TO ${r}`);
+      for (const database of revokeCreate)
+        await session.query(`REVOKE CREATE ON DATABASE ${quoteIdent(database)} FROM ${r}`);
+      for (const database of gone) await session.query(`REVOKE CONNECT ON DATABASE ${quoteIdent(database)} FROM ${r}`);
     });
   }
   return { warnings };

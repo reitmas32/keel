@@ -50,6 +50,7 @@ const grantsSchema = z
       level: z.string(),
       tables: z.array(z.string()).optional(),
       existing: z.boolean().optional(),
+      createSchemas: z.boolean().optional(),
     }),
   )
   .min(1, "elige al menos un acceso");
