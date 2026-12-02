@@ -33,7 +33,11 @@ export function NavLinks({ admin }: { admin: boolean }) {
   return (
     <ul className="sidebar-nav">
       {NAV.filter((item) => admin || !item.admin).map((item) => {
-        const active = pathname === item.href || pathname.startsWith(`${item.href}/`);
+        // Database projects live next to the apps.
+        const active =
+          pathname === item.href ||
+          pathname.startsWith(`${item.href}/`) ||
+          (item.href === "/apps" && pathname.startsWith("/databases"));
         return (
           <li key={item.href}>
             <Link href={item.href} className="nav-item" aria-current={active ? "page" : undefined}>

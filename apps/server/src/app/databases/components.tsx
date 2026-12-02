@@ -1,0 +1,621 @@
+"use client";
+
+import { type ReactNode, useActionState, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { IconPlus, IconRefresh, IconTrash } from "../icons";
+import { ConfirmButton, TokenNotice } from "../ui-client";
+import {
+  createRoleAction,
+  type DatabaseFormState,
+  linkDatabaseAction,
+  revokeRoleAction,
+  rotateRoleAction,
+  setAdminAction,
+  updateDatabaseAction,
+} from "./actions";
+
+type Level = "read" | "readwrite" | "owner";
+
+const LEVELS: { value: Level; label: string; hint: string }[] = [
+  { value: "read", label: "Solo lectura", hint: "SELECT en sus tablas, también las que se creen después." },
+  {
+    value: "readwrite",
+    label: "Lectura y escritura",
+    hint: "SELECT, INSERT, UPDATE y DELETE; no crea ni altera tablas.",
+  },
+  {
+    value: "owner",
+    label: "Dueño de un schema nuevo",
+    hint: "keel crea el schema con CREATE SCHEMA … AUTHORIZATION: el rol corre sus migraciones ahí.",
+  },
+];
+
+function FormError({ error }: { error: string | undefined }) {
+  return error ? (
+    <p className="error" role="alert">
+      {error}
+    </p>
+  ) : null;
+}
+
+function Notice({ state }: { state: DatabaseFormState }) {
+  return state.notice && !state.password ? (
+    <p className="hint" role="status">
+      {state.notice}
+    </p>
+  ) : null;
+}
+
+/** What keel did with a new password: where it wrote the DSN, or the password and DSN, once. */
+export function SecretResult({ state }: { state: DatabaseFormState }) {
+  return (
+    <>
+      {state.written && (
+        <div className="alert" role="status">
+          <strong className="alert-title">{state.notice}</strong>
+          <div>
+            DSN escrito en <code>{state.written}</code>, sin mostrarlo. Redespliega el servicio para que lo lea.
+          </div>
+        </div>
+      )}
+      {state.envError && (
+        <p className="error" role="alert">
+          {state.envError}
+        </p>
+      )}
+      {state.password && state.dsn && (
+        <TokenNotice
+          token={state.dsn}
+          title={`${state.notice ?? ""} Guarda el DSN ahora: no se vuelve a mostrar.`}
+          hint={
+            <>
+              Usa la dirección interna de Dokploy: funciona desde servicios en el mismo servidor que la base. La
+              contraseña sola: <code>{state.password}</code>
+            </>
+          }
+        />
+      )}
+      {state.warnings && state.warnings.length > 0 && (
+        <ul className="plain-list hint">
+          {state.warnings.map((w) => (
+            <li key={w}>⚠ {w}</li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
+
+export function LinkDatabaseForm() {
+  const [state, action, pending] = useActionState<DatabaseFormState, FormData>(linkDatabaseAction, {});
+  return (
+    <>
+      <form action={action} className="form-stack">
+        <div className="field">
+          <label className="label" htmlFor="db-dokploy">
+            URL o id del Postgres en Dokploy
+          </label>
+          <input
+            id="db-dokploy"
+            className="input"
+            name="dokploy"
+            required
+            placeholder="https://dokploy…/services/postgres/…"
+          />
+        </div>
+        <div className="field">
+          <label className="label" htmlFor="db-name">
+            Nombre <span className="muted">(opcional)</span>
+          </label>
+          <input id="db-name" className="input" name="name" placeholder="Konectus dev" />
+        </div>
+        <details>
+          <summary className="hint">¿keel corre en otro servidor que la base?</summary>
+          <div className="form-stack">
+            <p className="hint">
+              keel se conecta por la red interna de Dokploy, que solo alcanza bases del mismo servidor. Si la base está
+              en otro (p.ej. keel en OPS y la base en DEV 1), pon una dirección que keel sí alcance: su IP de Tailscale
+              y el puerto publicado del Postgres.
+            </p>
+            <div className="field">
+              <label className="label" htmlFor="db-connect-host">
+                Host de conexión
+              </label>
+              <input id="db-connect-host" className="input" name="connectHost" placeholder="100.64.0.7" />
+            </div>
+            <div className="field">
+              <label className="label" htmlFor="db-connect-port">
+                Puerto
+              </label>
+              <input id="db-connect-port" className="input" name="connectPort" inputMode="numeric" placeholder="5432" />
+            </div>
+          </div>
+        </details>
+        <button type="submit" className="btn" disabled={pending}>
+          <IconPlus />
+          {pending ? "Vinculando…" : "Vincular base de datos"}
+        </button>
+      </form>
+      <FormError error={state.error} />
+    </>
+  );
+}
+
+export function DatabaseSettingsForm({
+  databaseId,
+  name,
+  connectHost,
+  connectPort,
+}: {
+  databaseId: string;
+  name: string;
+  connectHost: string | null;
+  connectPort: number | null;
+}) {
+  const [state, action, pending] = useActionState<DatabaseFormState, FormData>(
+    updateDatabaseAction.bind(null, databaseId),
+    {},
+  );
+  return (
+    <form action={action} className="form-panel">
+      <div className="form-grid">
+        <div className="field span-4">
+          <label className="label" htmlFor="dbs-name">
+            Nombre
+          </label>
+          <input id="dbs-name" className="input" name="name" defaultValue={name} />
+        </div>
+        <div className="field span-5">
+          <label className="label" htmlFor="dbs-host">
+            Host de conexión de keel
+          </label>
+          <input
+            id="dbs-host"
+            className="input"
+            name="connectHost"
+            defaultValue={connectHost ?? ""}
+            placeholder="vacío: la dirección interna"
+          />
+        </div>
+        <div className="field span-3">
+          <label className="label" htmlFor="dbs-port">
+            Puerto
+          </label>
+          <input
+            id="dbs-port"
+            className="input"
+            name="connectPort"
+            inputMode="numeric"
+            defaultValue={connectPort ?? ""}
+            placeholder="5432"
+          />
+        </div>
+      </div>
+      <div className="form-actions">
+        <Notice state={state} />
+        <button type="submit" className="btn btn-outline" disabled={pending}>
+          {pending ? "Guardando…" : "Guardar"}
+        </button>
+      </div>
+      <FormError error={state.error} />
+    </form>
+  );
+}
+
+export function AdminCredentialsForm({
+  databaseId,
+  dokployHasCredentials,
+}: {
+  databaseId: string;
+  /** Whether Dokploy's postgres.one exposes the user and password it created the service with. */
+  dokployHasCredentials: boolean;
+}) {
+  const [state, action, pending] = useActionState<DatabaseFormState, FormData>(
+    setAdminAction.bind(null, databaseId),
+    {},
+  );
+  const [source, setSource] = useState<"dokploy" | "manual">(dokployHasCredentials ? "dokploy" : "manual");
+  return (
+    <form action={action} className="form-stack">
+      <div className="segmented" role="radiogroup" aria-label="Origen de las credenciales">
+        <label>
+          <input
+            type="radio"
+            name="source"
+            value="dokploy"
+            checked={source === "dokploy"}
+            disabled={!dokployHasCredentials}
+            onChange={() => setSource("dokploy")}
+          />
+          Usar las de Dokploy
+        </label>
+        <label>
+          <input
+            type="radio"
+            name="source"
+            value="manual"
+            checked={source === "manual"}
+            onChange={() => setSource("manual")}
+          />
+          Escribirlas
+        </label>
+      </div>
+      {source === "dokploy" ? (
+        <p className="hint">
+          keel lee el usuario y la contraseña con que Dokploy creó el Postgres (su superusuario), prueba la conexión y
+          los guarda cifrados.
+        </p>
+      ) : (
+        <div className="form-grid">
+          <div className="field span-6">
+            <label className="label" htmlFor="dba-user">
+              Usuario
+            </label>
+            <input id="dba-user" className="input" name="user" required autoComplete="off" />
+          </div>
+          <div className="field span-6">
+            <label className="label" htmlFor="dba-password">
+              Contraseña
+            </label>
+            <input
+              id="dba-password"
+              className="input"
+              name="password"
+              type="password"
+              required
+              autoComplete="new-password"
+            />
+          </div>
+        </div>
+      )}
+      <div className="form-actions">
+        <Notice state={state} />
+        <button type="submit" className="btn" disabled={pending}>
+          {pending ? "Probando conexión…" : "Probar y guardar"}
+        </button>
+      </div>
+      <FormError error={state.error} />
+    </form>
+  );
+}
+
+interface GrantRow {
+  key: number;
+  database: string;
+  schema: string;
+  level: Level;
+}
+
+export interface ScopeOption {
+  id: string;
+  label: string;
+}
+
+/**
+ * The new credential: a role name, what it reaches (databases and schemas listed live with the admin credentials, one
+ * row each) and where its DSN goes. keel generates the password.
+ */
+export function NewRoleForm({
+  databaseId,
+  objects,
+  scopes,
+  defaultDatabase,
+}: {
+  databaseId: string;
+  objects: { database: string; schemas: string[] }[];
+  scopes: ScopeOption[];
+  defaultDatabase: string;
+}) {
+  const [state, action, pending] = useActionState<DatabaseFormState, FormData>(
+    createRoleAction.bind(null, databaseId),
+    {},
+  );
+  const firstDb = objects.find((o) => o.database === defaultDatabase)?.database ?? objects[0]?.database ?? "";
+  const nextKey = useRef(1);
+  const [roleName, setRoleName] = useState("");
+  const [rows, setRows] = useState<GrantRow[]>([{ key: 0, database: firstDb, schema: "", level: "owner" }]);
+  const [target, setTarget] = useState<"scope" | "show">(scopes.length > 0 ? "scope" : "show");
+  const form = useRef<HTMLFormElement>(null);
+
+  useEffect(() => {
+    if (!state.ok) return;
+    form.current?.reset();
+    setRoleName("");
+    setRows([{ key: 0, database: firstDb, schema: "", level: "owner" }]);
+  }, [state, firstDb]);
+
+  const update = (key: number, change: Partial<GrantRow>) =>
+    setRows((current) => current.map((r) => (r.key === key ? { ...r, ...change } : r)));
+  const schemasOf = (database: string) => objects.find((o) => o.database === database)?.schemas ?? [];
+  const grants = rows.map(({ database, schema, level }) => ({
+    database,
+    // An owner row without a name gets the role's name, the usual convention.
+    schema: level === "owner" ? schema || roleName : schema,
+    level,
+  }));
+
+  return (
+    <>
+      <form ref={form} action={action} className="form-panel">
+        <div className="form-grid">
+          <div className="field span-6">
+            <label className="label" htmlFor="role-name">
+              Nombre del rol
+            </label>
+            <input
+              id="role-name"
+              className="input"
+              name="roleName"
+              required
+              pattern="[a-z_][a-z0-9_]*"
+              maxLength={63}
+              value={roleName}
+              onChange={(e) => setRoleName(e.target.value)}
+              placeholder="webhooks_dev"
+            />
+            <span className="field-hint">Minúsculas, números y _. keel genera la contraseña.</span>
+          </div>
+        </div>
+
+        <fieldset className="form-stack">
+          <legend className="label">Acceso</legend>
+          {rows.map((row) => {
+            const level = LEVELS.find((l) => l.value === row.level);
+            return (
+              <div key={row.key} className="form-grid">
+                <div className="field span-3">
+                  <label className="label" htmlFor={`grant-db-${row.key}`}>
+                    Base
+                  </label>
+                  <select
+                    id={`grant-db-${row.key}`}
+                    className="input"
+                    value={row.database}
+                    onChange={(e) => update(row.key, { database: e.target.value, schema: "" })}
+                  >
+                    {objects.map((o) => (
+                      <option key={o.database} value={o.database}>
+                        {o.database}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field span-4">
+                  <label className="label" htmlFor={`grant-level-${row.key}`}>
+                    Nivel
+                  </label>
+                  <select
+                    id={`grant-level-${row.key}`}
+                    className="input"
+                    value={row.level}
+                    onChange={(e) => update(row.key, { level: e.target.value as Level, schema: "" })}
+                  >
+                    {LEVELS.map((l) => (
+                      <option key={l.value} value={l.value}>
+                        {l.label}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="field-hint">{level?.hint}</span>
+                </div>
+                <div className="field span-4">
+                  <label className="label" htmlFor={`grant-schema-${row.key}`}>
+                    {row.level === "owner" ? "Schema nuevo" : "Schema"}
+                  </label>
+                  {row.level === "owner" ? (
+                    <input
+                      id={`grant-schema-${row.key}`}
+                      className="input"
+                      pattern="[a-z_][a-z0-9_]*"
+                      value={row.schema}
+                      onChange={(e) => update(row.key, { schema: e.target.value })}
+                      placeholder={roleName || "webhooks"}
+                    />
+                  ) : (
+                    <select
+                      id={`grant-schema-${row.key}`}
+                      className="input"
+                      required
+                      value={row.schema}
+                      onChange={(e) => update(row.key, { schema: e.target.value })}
+                    >
+                      <option value="">Elige…</option>
+                      {schemasOf(row.database).map((s) => (
+                        <option key={s} value={s}>
+                          {s}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+                <div className="field span-1">
+                  <span className="label">&nbsp;</span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    aria-label="Quitar acceso"
+                    disabled={rows.length === 1}
+                    onClick={() => setRows((current) => current.filter((r) => r.key !== row.key))}
+                  >
+                    <IconTrash />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+          <div>
+            <button
+              type="button"
+              className="btn btn-outline btn-sm"
+              onClick={() =>
+                setRows((current) => [
+                  ...current,
+                  { key: nextKey.current++, database: firstDb, schema: "", level: "read" },
+                ])
+              }
+            >
+              <IconPlus />
+              Otro schema
+            </button>
+          </div>
+        </fieldset>
+        <input type="hidden" name="grants" value={JSON.stringify(grants)} />
+
+        <fieldset className="form-stack">
+          <legend className="label">DSN</legend>
+          <div className="segmented" role="radiogroup" aria-label="Qué hacer con el DSN">
+            <label>
+              <input
+                type="radio"
+                name="target"
+                value="scope"
+                checked={target === "scope"}
+                disabled={scopes.length === 0}
+                onChange={() => setTarget("scope")}
+              />
+              Escribirlo en el env de un scope
+            </label>
+            <label>
+              <input
+                type="radio"
+                name="target"
+                value="show"
+                checked={target === "show"}
+                onChange={() => setTarget("show")}
+              />
+              Mostrarlo una vez
+            </label>
+          </div>
+          {target === "scope" && (
+            <div className="form-grid">
+              <div className="field span-7">
+                <label className="label" htmlFor="role-scope">
+                  Scope
+                </label>
+                <select id="role-scope" className="input" name="scopeId" required>
+                  {scopes.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.label}
+                    </option>
+                  ))}
+                </select>
+                <span className="field-hint">
+                  keel escribe la variable en el Environment del servicio en Dokploy sin mostrar el valor. En un
+                  Compose, la variable debe llegar al contenedor (<code>env_file</code> o{" "}
+                  <code>${"{POSTGRES_DSN}"}</code>).
+                </span>
+              </div>
+              <div className="field span-5">
+                <label className="label" htmlFor="role-variable">
+                  Variable
+                </label>
+                <input
+                  id="role-variable"
+                  className="input"
+                  name="envVariable"
+                  pattern="[A-Za-z_][A-Za-z0-9_]*"
+                  placeholder="POSTGRES_DSN"
+                />
+              </div>
+            </div>
+          )}
+        </fieldset>
+
+        <div className="form-actions">
+          <span />
+          <button type="submit" className="btn" disabled={pending || objects.length === 0}>
+            <IconPlus />
+            {pending ? "Creando…" : "Crear credencial"}
+          </button>
+        </div>
+        <FormError error={state.error} />
+      </form>
+      <SecretResult state={state} />
+    </>
+  );
+}
+
+/**
+ * A managed role's row with its rotate and revoke buttons. The cells come from the server; a rotation's result (the
+ * new DSN, shown once, or where keel wrote it) shows under the table, in `ROLE_RESULT_SLOT`, so a long DSN doesn't
+ * widen it.
+ */
+export const ROLE_RESULT_SLOT = "role-result-slot";
+
+export function ManagedRoleRow({
+  databaseId,
+  roleId,
+  roleName,
+  writesTo,
+  children,
+}: {
+  databaseId: string;
+  roleId: string;
+  roleName: string;
+  /** Where its DSN lives, if keel wrote it to a scope. */
+  writesTo: string | null;
+  /** The row's other cells. */
+  children: ReactNode;
+}) {
+  const [rotated, rotate, rotating] = useActionState<DatabaseFormState, FormData>(
+    rotateRoleAction.bind(null, databaseId, roleId),
+    {},
+  );
+  const [revoked, revoke, revoking] = useActionState<DatabaseFormState, FormData>(
+    revokeRoleAction.bind(null, databaseId, roleId),
+    {},
+  );
+  const error = rotated.error ?? revoked.error;
+  const showResult = Boolean(error || rotated.password || rotated.written || rotated.envError);
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
+  useEffect(() => setSlot(document.getElementById(ROLE_RESULT_SLOT)), []);
+  return (
+    <>
+      <tr>
+        {children}
+        <td>
+          <div className="row-actions">
+            <form action={rotate}>
+              <ConfirmButton
+                variant="outline"
+                size="sm"
+                disabled={rotating}
+                title={`¿Rotar la contraseña de ${roleName}?`}
+                message={
+                  writesTo
+                    ? `La actual deja de funcionar ya. keel escribe el DSN nuevo en ${writesTo}; redespliega el servicio después.`
+                    : "La actual deja de funcionar ya. keel te muestra la nueva una sola vez."
+                }
+                confirmLabel="Rotar"
+              >
+                <IconRefresh />
+                {rotating ? "Rotando…" : "Rotar"}
+              </ConfirmButton>
+            </form>
+            <form action={revoke}>
+              <ConfirmButton
+                size="sm"
+                disabled={revoking}
+                title={`¿Revocar ${roleName}?`}
+                message="keel le quita todos los permisos y borra el rol en Postgres (REVOKE + DROP ROLE). Lo que el rol era dueño (sus schemas y datos) pasa al admin; no se borra. El DSN que quede en un env deja de funcionar."
+                confirmLabel="Revocar"
+              >
+                <IconTrash />
+                {revoking ? "Revocando…" : "Revocar"}
+              </ConfirmButton>
+            </form>
+          </div>
+        </td>
+      </tr>
+      {showResult &&
+        slot &&
+        createPortal(
+          <div className="stack" style={{ gap: "0.5rem" }}>
+            <FormError error={error} />
+            <SecretResult state={rotated} />
+          </div>,
+          slot,
+        )}
+    </>
+  );
+}

@@ -218,6 +218,8 @@ describe.runIf(TEST_DB_ENGINE === "postgres")("Postgres schema", () => {
       "apps",
       "audit_log",
       "ci_results",
+      "database_roles",
+      "databases",
       "deploys",
       "freeze_windows",
       "invites",

@@ -199,6 +199,44 @@ CREATE TABLE IF NOT EXISTS notification_channels (
   enabled       INTEGER NOT NULL DEFAULT 1,
   created_at    TEXT NOT NULL
 );
+
+-- v0.16.0: a database project points at a Postgres service of Dokploy. \`host\`/\`port\` are its internal address (what
+-- the DSNs keel writes use); \`connect_host\`/\`connect_port\` override where keel itself connects (Tailscale, another
+-- server). Secrets are AES-256-GCM with KEEL_SECRETS_KEY (see secrets.ts), never plaintext.
+CREATE TABLE IF NOT EXISTS databases (
+  id               TEXT PRIMARY KEY,
+  name             TEXT NOT NULL,
+  dokploy_url      TEXT NOT NULL,
+  dokploy_id       TEXT NOT NULL UNIQUE,
+  host             TEXT NOT NULL,
+  port             INTEGER NOT NULL,
+  database_name    TEXT NOT NULL,
+  connect_host     TEXT,
+  connect_port     INTEGER,
+  admin_user       TEXT,
+  admin_secret     TEXT,
+  admin_source     TEXT,
+  admin_checked_at TEXT,
+  created_at       TEXT NOT NULL
+);
+
+-- v0.16.0: the Postgres roles keel created in a database project, with what they can reach (JSON) and the scope whose
+-- env holds their DSN, if any.
+CREATE TABLE IF NOT EXISTS database_roles (
+  id           TEXT PRIMARY KEY,
+  database_id  TEXT NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
+  role_name    TEXT NOT NULL,
+  secret       TEXT NOT NULL,
+  grants       TEXT NOT NULL,
+  scope_id     TEXT REFERENCES scopes(id) ON DELETE SET NULL,
+  env_variable TEXT,
+  created_by   TEXT,
+  created_at   TEXT NOT NULL,
+  rotated_at   TEXT,
+  UNIQUE (database_id, role_name)
+);
+
+CREATE INDEX IF NOT EXISTS database_roles_database ON database_roles (database_id);
 `;
 
 const tableExists = (db: DatabaseSync, table: string) =>

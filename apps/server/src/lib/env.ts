@@ -1,5 +1,6 @@
 import { ANONYMOUS_ROLES, API_AUTH_MODES } from "@keel/shared";
 import { z } from "zod";
+import { parseSecretKeys } from "./secrets";
 
 export const DB_ENGINES = ["sqlite", "postgres"] as const;
 
@@ -107,6 +108,9 @@ const envSchema = z
     KEEL_NOTIFY_TEMPLATE: optional(z.string().max(1000).optional()),
     // Comma-separated events the environment channels receive; empty or `*` means all of them.
     KEEL_NOTIFY_EVENTS: optional(z.string().trim().optional()),
+    // AES-256-GCM keys for the secrets keel stores (database credentials): `[id:]base64` of 32 bytes, comma-separated;
+    // the first one encrypts. Without it, database projects can't store or manage credentials.
+    KEEL_SECRETS_KEY: optional(z.string().trim().optional()),
   })
   .superRefine((env, ctx) => {
     const accounts = ["ACCOUNTS_URL", "ACCOUNTS_PUBLISHABLE_KEY", "ACCOUNTS_APP_ID"] as const;
@@ -138,6 +142,12 @@ const envSchema = z
         path: ["KEEL_SLACK_BOT_TOKEN"],
         message: "debe ser un token de bot de Slack (xoxb-…).",
       });
+    }
+    try {
+      parseSecretKeys(env.KEEL_SECRETS_KEY);
+    } catch (error) {
+      // The message never includes a key.
+      ctx.addIssue({ code: "custom", path: ["KEEL_SECRETS_KEY"], message: (error as Error).message });
     }
     if (env.DB_ENGINE === "postgres" && !env.POSTGRES_DSN) {
       ctx.addIssue({

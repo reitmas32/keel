@@ -14,6 +14,7 @@ import {
 } from "@keel/shared";
 import type { Db, Row, SqlValue } from "./db";
 import type { FreezeWindow } from "./freeze";
+import type { DatabaseGrant } from "./pg-admin";
 import { BOOTSTRAP_ADMIN } from "./postgres-schema.mjs";
 
 export interface App {
@@ -176,6 +177,85 @@ export interface NotificationChannel {
   enabled: boolean;
   createdAt: string;
 }
+
+export const ADMIN_SOURCES = ["manual", "dokploy"] as const;
+export type AdminSource = (typeof ADMIN_SOURCES)[number];
+
+/** A database project: a Postgres service of Dokploy whose credentials keel can manage. No secret leaves the store here. */
+export interface DatabaseProject {
+  id: string;
+  name: string;
+  dokployUrl: string;
+  dokployId: string;
+  /** The service's address inside Dokploy's network: what the DSNs keel writes point at. */
+  host: string;
+  port: number;
+  /** The database Dokploy created it with; keel's admin connection opens it. */
+  databaseName: string;
+  /** Where keel itself connects, when it can't use the internal address (another server, Tailscale). */
+  connectHost: string | null;
+  connectPort: number | null;
+  adminUser: string | null;
+  adminSource: AdminSource | null;
+  /** When keel last connected successfully with the admin credentials. */
+  adminCheckedAt: string | null;
+  createdAt: string;
+}
+
+/** A Postgres role keel created in a database project. Its password stays in the store, encrypted. */
+export interface DatabaseRole {
+  id: string;
+  databaseId: string;
+  roleName: string;
+  grants: DatabaseGrant[];
+  /** The scope whose env holds its DSN, if keel wrote one; null after the scope is unlinked. */
+  scopeId: string | null;
+  envVariable: string | null;
+  createdBy: string | null;
+  createdAt: string;
+  rotatedAt: string | null;
+}
+
+const toDatabase = (r: Row): DatabaseProject => ({
+  id: r.id as string,
+  name: r.name as string,
+  dokployUrl: r.dokploy_url as string,
+  dokployId: r.dokploy_id as string,
+  host: r.host as string,
+  port: Number(r.port),
+  databaseName: r.database_name as string,
+  connectHost: (r.connect_host as string | null) ?? null,
+  connectPort: r.connect_port == null ? null : Number(r.connect_port),
+  adminUser: (r.admin_user as string | null) ?? null,
+  adminSource: (r.admin_source as AdminSource | null) ?? null,
+  adminCheckedAt: (r.admin_checked_at as string | null) ?? null,
+  createdAt: r.created_at as string,
+});
+
+function parseGrants(raw: unknown): DatabaseGrant[] {
+  try {
+    return JSON.parse(String(raw)) as DatabaseGrant[];
+  } catch {
+    return [];
+  }
+}
+
+const toDatabaseRole = (r: Row): DatabaseRole => ({
+  id: r.id as string,
+  databaseId: r.database_id as string,
+  roleName: r.role_name as string,
+  grants: parseGrants(r.grants),
+  scopeId: (r.scope_id as string | null) ?? null,
+  envVariable: (r.env_variable as string | null) ?? null,
+  createdBy: (r.created_by as string | null) ?? null,
+  createdAt: r.created_at as string,
+  rotatedAt: (r.rotated_at as string | null) ?? null,
+});
+
+const DATABASE_COLUMNS = `id, name, dokploy_url, dokploy_id, host, port, database_name, connect_host, connect_port,
+  admin_user, admin_source, admin_checked_at, created_at`;
+const DATABASE_ROLE_COLUMNS =
+  "id, database_id, role_name, grants, scope_id, env_variable, created_by, created_at, rotated_at";
 
 const toChannel = (r: Row): NotificationChannel => ({
   id: r.id as string,
@@ -864,6 +944,174 @@ export class Store {
 
   async deleteChannel(id: string): Promise<void> {
     await this.db.run("DELETE FROM notification_channels WHERE id = ?", [id]);
+  }
+
+  // --- database projects ---
+  // Secrets (`admin_secret`, `database_roles.secret`) are only read by the methods named after them, already encrypted.
+
+  async createDatabase(
+    input: Omit<DatabaseProject, "id" | "createdAt" | "adminUser" | "adminSource" | "adminCheckedAt">,
+    now: Date,
+  ): Promise<DatabaseProject> {
+    const id = randomUUID();
+    await this.db.run(
+      `INSERT INTO databases (id, name, dokploy_url, dokploy_id, host, port, database_name, connect_host, connect_port,
+         created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        input.name,
+        input.dokployUrl,
+        input.dokployId,
+        input.host,
+        input.port,
+        input.databaseName,
+        input.connectHost,
+        input.connectPort,
+        now.toISOString(),
+      ],
+    );
+    return (await this.getDatabase(id)) as DatabaseProject;
+  }
+
+  async listDatabases(): Promise<DatabaseProject[]> {
+    return (await this.db.all(`SELECT ${DATABASE_COLUMNS} FROM databases ORDER BY name, created_at`)).map(toDatabase);
+  }
+
+  async getDatabase(id: string): Promise<DatabaseProject | undefined> {
+    const row = await this.db.get(`SELECT ${DATABASE_COLUMNS} FROM databases WHERE id = ?`, [id]);
+    return row ? toDatabase(row) : undefined;
+  }
+
+  async getDatabaseByDokployId(dokployId: string): Promise<DatabaseProject | undefined> {
+    const row = await this.db.get(`SELECT ${DATABASE_COLUMNS} FROM databases WHERE dokploy_id = ?`, [dokployId]);
+    return row ? toDatabase(row) : undefined;
+  }
+
+  async updateDatabaseConnection(
+    id: string,
+    input: { name: string; connectHost: string | null; connectPort: number | null },
+  ): Promise<void> {
+    await this.db.run("UPDATE databases SET name = ?, connect_host = ?, connect_port = ? WHERE id = ?", [
+      input.name,
+      input.connectHost,
+      input.connectPort,
+      id,
+    ]);
+  }
+
+  /** Stores (or with null, forgets) the admin credentials. `secret` must already be encrypted. */
+  async setDatabaseAdmin(
+    id: string,
+    admin: { user: string; secret: string; source: AdminSource; checkedAt: Date } | null,
+  ): Promise<void> {
+    await this.db.run(
+      "UPDATE databases SET admin_user = ?, admin_secret = ?, admin_source = ?, admin_checked_at = ? WHERE id = ?",
+      [
+        admin?.user ?? null,
+        admin?.secret ?? null,
+        admin?.source ?? null,
+        admin ? admin.checkedAt.toISOString() : null,
+        id,
+      ],
+    );
+  }
+
+  /** The encrypted admin password, or null without one. */
+  async getDatabaseAdminSecret(id: string): Promise<string | null> {
+    const row = await this.db.get("SELECT admin_secret FROM databases WHERE id = ?", [id]);
+    return (row?.admin_secret as string | null | undefined) ?? null;
+  }
+
+  async deleteDatabase(id: string): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      await tx.run("DELETE FROM database_roles WHERE database_id = ?", [id]);
+      await tx.run("DELETE FROM databases WHERE id = ?", [id]);
+    });
+  }
+
+  /** `secret` must already be encrypted. */
+  async createDatabaseRole(
+    input: Omit<DatabaseRole, "createdAt" | "rotatedAt"> & { secret: string },
+    now: Date,
+  ): Promise<DatabaseRole> {
+    await this.db.run(
+      `INSERT INTO database_roles (id, database_id, role_name, secret, grants, scope_id, env_variable, created_by,
+         created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        input.id,
+        input.databaseId,
+        input.roleName,
+        input.secret,
+        JSON.stringify(input.grants),
+        input.scopeId,
+        input.envVariable,
+        input.createdBy,
+        now.toISOString(),
+      ],
+    );
+    return (await this.getDatabaseRole(input.id)) as DatabaseRole;
+  }
+
+  async listDatabaseRoles(databaseId: string): Promise<DatabaseRole[]> {
+    return (
+      await this.db.all(
+        `SELECT ${DATABASE_ROLE_COLUMNS} FROM database_roles WHERE database_id = ? ORDER BY role_name`,
+        [databaseId],
+      )
+    ).map(toDatabaseRole);
+  }
+
+  async countDatabaseRoles(): Promise<Record<string, number>> {
+    const rows = await this.db.all("SELECT database_id, count(*) AS n FROM database_roles GROUP BY database_id");
+    return Object.fromEntries(rows.map((r) => [r.database_id as string, Number(r.n)]));
+  }
+
+  async getDatabaseRole(id: string): Promise<DatabaseRole | undefined> {
+    const row = await this.db.get(`SELECT ${DATABASE_ROLE_COLUMNS} FROM database_roles WHERE id = ?`, [id]);
+    return row ? toDatabaseRole(row) : undefined;
+  }
+
+  async getDatabaseRoleSecret(id: string): Promise<string | null> {
+    const row = await this.db.get("SELECT secret FROM database_roles WHERE id = ?", [id]);
+    return (row?.secret as string | undefined) ?? null;
+  }
+
+  /** A new (encrypted) password, after a rotation. */
+  async setDatabaseRoleSecret(id: string, secret: string, rotatedAt: Date): Promise<void> {
+    await this.db.run("UPDATE database_roles SET secret = ?, rotated_at = ? WHERE id = ?", [
+      secret,
+      rotatedAt.toISOString(),
+      id,
+    ]);
+  }
+
+  async deleteDatabaseRole(id: string): Promise<void> {
+    await this.db.run("DELETE FROM database_roles WHERE id = ?", [id]);
+  }
+
+  /** Every stored database secret, encrypted, to re-encrypt with a new key. */
+  async listDatabaseSecrets(): Promise<{ kind: "admin" | "role"; id: string; secret: string }[]> {
+    const admins = await this.db.all("SELECT id, admin_secret FROM databases WHERE admin_secret IS NOT NULL");
+    const roles = await this.db.all("SELECT id, secret FROM database_roles");
+    return [
+      ...admins.map((r) => ({ kind: "admin" as const, id: r.id as string, secret: r.admin_secret as string })),
+      ...roles.map((r) => ({ kind: "role" as const, id: r.id as string, secret: r.secret as string })),
+    ];
+  }
+
+  /** Replaces an admin secret only if it is still `expected` (another replica may have re-encrypted it already). */
+  async replaceDatabaseAdminSecret(id: string, expected: string, secret: string): Promise<void> {
+    await this.db.run("UPDATE databases SET admin_secret = ? WHERE id = ? AND admin_secret = ?", [
+      secret,
+      id,
+      expected,
+    ]);
+  }
+
+  async replaceDatabaseRoleSecret(id: string, expected: string, secret: string): Promise<void> {
+    await this.db.run("UPDATE database_roles SET secret = ? WHERE id = ? AND secret = ?", [secret, id, expected]);
   }
 
   // --- freeze windows ---

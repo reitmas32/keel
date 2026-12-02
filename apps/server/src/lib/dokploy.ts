@@ -27,6 +27,37 @@ export interface DokployClient {
   findService(kind: ScopeKind, id: string): Promise<DokployServiceInfo | undefined>;
   /** Every application and compose of every project and environment. Throws DokployError when Dokploy fails. */
   listServices(): Promise<DokployServiceInfo[]>;
+  /**
+   * A Postgres service (`postgres.one`), or undefined when Dokploy says it doesn't exist. Its credentials are only
+   * returned for keel to encrypt; they never reach a log or the browser. Throws DokployError when Dokploy fails.
+   */
+  findPostgres(id: string): Promise<DokployPostgresInfo | undefined>;
+  /**
+   * Sets `name=value` in the Environment of an application or compose, adding the line when it is missing, without
+   * redeploying. Returns whether the variable was added or replaced.
+   */
+  setServiceEnv(target: { kind: ScopeKind; id: string }, name: string, value: string): Promise<"added" | "updated">;
+}
+
+/** A Postgres service of Dokploy, as a database project needs it. */
+export interface DokployPostgresInfo {
+  id: string;
+  name: string;
+  /** The service's name on Dokploy's network: the host other services reach it at. */
+  appName: string;
+  /** The port inside Dokploy's network (Postgres' own, 5432). */
+  internalPort: number;
+  /** The port published on the server, if any. */
+  externalPort: number | null;
+  databaseName: string;
+  /** The superuser Dokploy created it with (POSTGRES_USER / POSTGRES_PASSWORD), when Dokploy exposes them. */
+  databaseUser: string | null;
+  databasePassword: string | null;
+  project: string;
+  environment: string | null;
+  /** The Dokploy server it runs on (null: Dokploy's own server). */
+  serverId: string | null;
+  dashboardUrl: string;
 }
 
 /** A Dokploy application or compose, with where it lives and its dashboard URL. */
@@ -59,6 +90,28 @@ export const DEFAULT_TAG_VARIABLE = "DOCKER_TAG";
  * Extracts the service id from a Dokploy dashboard URL, e.g.
  * `https://dokploy.example.com/dashboard/project/<p>/environment/<e>/services/application/<id>`.
  */
+/** The id of a Dokploy Postgres service, from its dashboard URL (`…/services/postgres/<id>`) or the id itself. */
+export function parseDokployPostgres(input: string): string | undefined {
+  const value = input.trim();
+  if (/^[A-Za-z0-9_-]{4,}$/.test(value)) return value;
+  try {
+    return new URL(value).pathname.match(/\/services\/postgres\/([A-Za-z0-9_-]+)\/?$/)?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Sets `name=value` in a dotenv block like setEnvVariable, and appends the line when the variable isn't there. The
+ * value is inserted literally (no `$` replacement patterns).
+ */
+export function upsertEnvVariable(env: string, name: string, value: string): { env: string; added: boolean } {
+  const line = new RegExp(`^(\\s*(?:export\\s+)?${name}\\s*=).*$`, "m");
+  if (line.test(env)) return { env: env.replace(line, (_match, start: string) => `${start}${value}`), added: false };
+  const base = env.replace(/\s+$/, "");
+  return { env: `${base}${base ? "\n" : ""}${name}=${value}\n`, added: true };
+}
+
 export function parseDokployServiceUrl(url: string): { kind: ScopeKind; id: string } | undefined {
   let pathname: string;
   try {
@@ -76,7 +129,7 @@ export function parseDokployServiceUrl(url: string): { kind: ScopeKind; id: stri
  */
 export function dokployDashboardUrl(
   baseUrl: string,
-  service: { kind: ScopeKind; id: string; projectId?: string | null; environmentId?: string | null },
+  service: { kind: ScopeKind | "postgres"; id: string; projectId?: string | null; environmentId?: string | null },
 ): string {
   const base = `${baseUrl.replace(/\/+$/, "")}/dashboard`;
   const project = service.projectId ? `/project/${service.projectId}` : "";
@@ -114,6 +167,22 @@ interface DokployApplication {
 interface DokployCompose {
   composeId: string;
   env: string | null;
+}
+
+interface DokployApplicationEnv {
+  env: string | null;
+  buildArgs?: string | null;
+  buildSecrets?: string | null;
+}
+
+/** What `postgres.one` returns that keel reads. */
+interface DokployPostgresRecord extends DokployServiceRecord {
+  postgresId?: string;
+  databaseName?: string;
+  databaseUser?: string | null;
+  databasePassword?: string | null;
+  externalPort?: number | null;
+  serverId?: string | null;
 }
 
 /** The fields `describe()` reads; `application.one` and `compose.one` both carry them. */
@@ -289,6 +358,57 @@ export class HttpDokployClient implements DokployClient {
       else add(project, project);
     }
     return services;
+  }
+
+  async findPostgres(id: string): Promise<DokployPostgresInfo | undefined> {
+    let record: DokployPostgresRecord;
+    try {
+      record = await this.get<DokployPostgresRecord>("postgres.one", { postgresId: id });
+    } catch (error) {
+      if (error instanceof DokployError && error.status === 404) return undefined;
+      throw error;
+    }
+    if (!record?.appName) return undefined;
+    const environment = record.environment;
+    const projectId = environment?.projectId ?? environment?.project?.projectId ?? record.projectId ?? null;
+    const environmentId = record.environmentId ?? environment?.environmentId ?? null;
+    return {
+      id,
+      name: record.name ?? id,
+      appName: record.appName,
+      internalPort: 5432,
+      externalPort: record.externalPort ?? null,
+      databaseName: record.databaseName || "postgres",
+      databaseUser: record.databaseUser || null,
+      databasePassword: record.databasePassword || null,
+      project: environment?.project?.name ?? record.project?.name ?? "",
+      environment: environment?.name ?? null,
+      serverId: record.serverId ?? null,
+      dashboardUrl: dokployDashboardUrl(this.baseUrl, { kind: "postgres", id, projectId, environmentId }),
+    };
+  }
+
+  async setServiceEnv(
+    target: { kind: ScopeKind; id: string },
+    name: string,
+    value: string,
+  ): Promise<"added" | "updated"> {
+    if (target.kind === "compose") {
+      const compose = await this.get<DokployCompose>("compose.one", { composeId: target.id });
+      const { env, added } = upsertEnvVariable(compose.env ?? "", name, value);
+      await this.post("compose.saveEnvironment", { composeId: target.id, env });
+      return added ? "added" : "updated";
+    }
+    const app = await this.get<DokployApplicationEnv>("application.one", { applicationId: target.id });
+    const { env, added } = upsertEnvVariable(app.env ?? "", name, value);
+    // saveEnvironment replaces the build args (and secrets) too: send them back as they are.
+    await this.post("application.saveEnvironment", {
+      applicationId: target.id,
+      env,
+      buildArgs: app.buildArgs ?? "",
+      ...(app.buildSecrets !== undefined && { buildSecrets: app.buildSecrets ?? "" }),
+    });
+    return added ? "added" : "updated";
   }
 
   private async deployApplication(applicationId: string, tag: string): Promise<string> {

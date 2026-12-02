@@ -1,6 +1,8 @@
 import Link from "next/link";
 import { getContext } from "@/lib/context";
-import { IconApps, IconLock, IconRepo, IconServer } from "../icons";
+import { SECRETS_KEY_MISSING } from "@/lib/secrets";
+import { LinkDatabaseForm } from "../databases/components";
+import { IconApps, IconDatabase, IconKey, IconLock, IconRepo, IconServer } from "../icons";
 import { requireMember, viewerIsAdmin } from "../session";
 import { DeployBadge, EmptyState, Page, PageHeader, StatusBadge } from "../ui";
 import { CreateAppForm } from "./components";
@@ -8,7 +10,9 @@ import { CreateAppForm } from "./components";
 export default async function AppsPage() {
   const viewer = await requireMember();
   const admin = viewerIsAdmin(viewer);
-  const { store } = await getContext();
+  const { store, keyring } = await getContext();
+  const databases = await store.listDatabases();
+  const roleCounts = await store.countDatabaseRoles();
   const apps = await Promise.all(
     (await store.listApps()).map(async (app) => {
       const scopes = await store.listScopes(app.id);
@@ -83,6 +87,68 @@ export default async function AppsPage() {
           Un admin de keel puede crearlas.
         </EmptyState>
       )}
+
+      <section id="bases-de-datos" className="stack">
+        <div className="page-header">
+          <div>
+            <h2>Bases de datos</h2>
+            <p>
+              Postgres de Dokploy cuyos roles gestiona keel: crea credenciales con acceso por schema, las escribe en el
+              env de un scope sin mostrarlas, las rota y las revoca.
+            </p>
+          </div>
+        </div>
+        {!keyring && (databases.length > 0 || admin) && (
+          <div className="alert" role="status">
+            <strong className="alert-title">Desactivado</strong>
+            <div>{SECRETS_KEY_MISSING}</div>
+          </div>
+        )}
+        <div className="card-grid">
+          {databases.map((database) => (
+            <Link key={database.id} href={`/databases/${database.id}`} className="card app-card">
+              <div className="app-card-head">
+                <div className="stack" style={{ gap: "0.25rem", minWidth: 0 }}>
+                  <h2 className="card-title">{database.name}</h2>
+                  <span className="muted small" style={{ overflowWrap: "anywhere" }}>
+                    Postgres · {database.host}
+                  </span>
+                </div>
+                <span className="tile-icon">
+                  <IconDatabase />
+                </span>
+              </div>
+              <div className="app-card-meta">
+                <span className="meta-item">
+                  <IconKey />
+                  {(roleCounts[database.id] ?? 0) === 1
+                    ? "1 credencial"
+                    : `${roleCounts[database.id] ?? 0} credenciales`}
+                </span>
+                {database.adminUser ? (
+                  <StatusBadge tone="done">admin guardado</StatusBadge>
+                ) : (
+                  <StatusBadge tone="idle">solo lectura</StatusBadge>
+                )}
+              </div>
+            </Link>
+          ))}
+          {admin && keyring && (
+            <section className="card new-card">
+              <div className="card-header">
+                <div>
+                  <h2 className="card-title">Vincular base de datos</h2>
+                  <p className="card-description">Un servicio Postgres de Dokploy, por su URL o id.</p>
+                </div>
+              </div>
+              <div className="card-content">
+                <LinkDatabaseForm />
+              </div>
+            </section>
+          )}
+        </div>
+        {databases.length === 0 && !admin && <p className="hint">Todavía no hay bases de datos vinculadas.</p>}
+      </section>
     </Page>
   );
 }

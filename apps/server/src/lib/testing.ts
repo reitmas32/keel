@@ -8,6 +8,7 @@ import {
   type DokployClient,
   type DokployDeploymentStatus,
   DokployError,
+  type DokployPostgresInfo,
   type DokployServiceInfo,
   type DokployTarget,
 } from "./dokploy";
@@ -109,6 +110,40 @@ export class FakeDokploy implements DokployClient {
   async listServices() {
     if (this.servicesError) throw new DokployError(this.servicesError);
     return this.services;
+  }
+
+  /** What `findPostgres` sees. Its credentials are test values. */
+  postgres: DokployPostgresInfo[] = [
+    {
+      id: "pg789",
+      name: "konectus-db",
+      appName: "dev-konectus-db-a1",
+      internalPort: 5432,
+      externalPort: null,
+      databaseName: "konectus",
+      databaseUser: "postgres",
+      databasePassword: "dokploy-test-password",
+      project: "DEV",
+      environment: "production",
+      serverId: null,
+      dashboardUrl: "https://dokploy.example.com/dashboard/project/p1/environment/e1/services/postgres/pg789",
+    },
+  ];
+
+  async findPostgres(id: string) {
+    if (this.servicesError) throw new DokployError(this.servicesError);
+    return this.postgres.find((p) => p.id === id);
+  }
+
+  /** Every env write: the service, the variable and its value. `envError` makes it fail. */
+  envWrites: { kind: string; id: string; name: string; value: string }[] = [];
+  envError: string | undefined;
+
+  async setServiceEnv(target: { kind: DokployTarget["kind"]; id: string }, name: string, value: string) {
+    if (this.envError) throw new DokployError(this.envError);
+    const existed = this.envWrites.some((w) => w.kind === target.kind && w.id === target.id && w.name === name);
+    this.envWrites.push({ ...target, name, value });
+    return existed ? ("updated" as const) : ("added" as const);
   }
 }
 

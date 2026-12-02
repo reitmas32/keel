@@ -252,6 +252,7 @@ KEEL_ADMIN_PASSWORD=<contraseña larga y aleatoria>
 | `POSTGRES_DSN`                | con `postgres`       | `postgres://usuario:contraseña@host:5432/base`               |
 | `KEEL_API_AUTH`               | no (`optional`)      | `required`: toda la API (salvo `/health` y `/ci-result`) pide token |
 | `KEEL_ANONYMOUS_ROLE`         | no (`deployer`)      | Rol de las llamadas sin token: `none`, `viewer`, `publisher` o `deployer` |
+| `KEEL_SECRETS_KEY`            | para bases de datos  | Llave AES-256-GCM (32 bytes en base64) que cifra las credenciales de [bases de datos](#bases-de-datos) |
 
 Si falta una variable requerida, el deploy del compose falla mostrando su descripción. Para generar la contraseña: `openssl rand -base64 24`.
 
@@ -305,7 +306,7 @@ Cada persona entra al admin con su email y contraseña, y su rol decide qué pue
 | `publisher`  | registrar versiones (`keel create-version`)                                                  |
 | `deployer`   | desplegar (`keel deploy`, `rollback`, `promote`)                                             |
 | `maintainer` | bloquear y desbloquear scopes; en el admin, agregar y desvincular scopes y rotar el token de CI de la app |
-| `admin`      | todo: miembros, tokens de todos, crear y eliminar apps, auditoría                            |
+| `admin`      | todo: miembros, tokens de todos, crear y eliminar apps, bases de datos, auditoría            |
 
 En **Miembros**, un admin puede dar **permisos por repo y scope** con patrones `*` (p.ej. repo `konectus-io/*` y patrón de scope `prod*` → `viewer`): suben o bajan el rol donde coinciden, gana el más específico y, empatados, el rol más bajo. A un `admin` nunca se le baja. Un token puede tener un **rol máximo** menor que el de su dueño. Si la API niega algo responde `403` con el rol y la acción. Todo cambio desde la API o el admin queda en **Auditoría**.
 
@@ -358,6 +359,54 @@ Crear la app y rotar su token desde la CLI necesita un servidor de keel v0.8.0 o
    | Compose     | La imagen usa la variable del tag (`image: ${DOCKER_IMAGE}:${DOCKER_TAG}`) y esa variable está en Environment | Pone `DOCKER_TAG=v1.4.0` en Environment, sin tocar el resto, y redespliega       |
 
    En un Compose, todos los servicios que usan esa variable se actualizan juntos. Si la variable no está definida en el Environment, keel no despliega y marca el deploy como fallido con el motivo.
+
+## Bases de datos
+
+Además de apps (repos), keel puede gestionar las **credenciales de un Postgres de Dokploy**: crear un rol por servicio con acceso solo a los schemas que necesita, escribir su DSN en el env de un scope sin que nadie lo vea, rotar su contraseña y revocarlo. Todo queda en **Auditoría** y solo lo hacen los **admins** de keel (los demás miembros ven la base y sus roles, nunca una contraseña).
+
+### La llave: `KEEL_SECRETS_KEY`
+
+keel guarda cifradas (AES-256-GCM, un IV aleatorio por valor y ligadas a su fila) las credenciales de admin y las de cada rol que crea. La llave son 32 bytes en base64:
+
+```bash
+openssl rand -base64 32
+```
+
+Define `KEEL_SECRETS_KEY` en el Environment de keel y redespliega. **Sin ella el tipo Base de datos queda desactivado** (el admin lo dice) y keel nunca guarda una credencial en claro. Si la pierdes, las credenciales guardadas no se pueden descifrar: vuelve a guardar las de admin y rota los roles.
+
+Para **rotar la llave**, ponle un id a cada una y la nueva primero: `KEEL_SECRETS_KEY=k2:<nueva>,k1:<vieja>`. La primera cifra y todas descifran; al arrancar keel re-cifra con la nueva lo que tenía con la vieja. Cuando el log diga `secrets.reencrypted`, puedes quitar la vieja. Una llave sin id recibe uno derivado de ella misma.
+
+### Vincular un Postgres
+
+En **Apps → Bases de datos → Vincular base de datos**, pega la URL del Postgres en Dokploy (`…/services/postgres/<id>`) o su id. keel lee de Dokploy (`postgres.one`) su host interno (el `appName`), el puerto 5432 y la base con que se creó.
+
+**Red: keel tiene que alcanzar el puerto del Postgres.** Por defecto keel se conecta al host interno, que solo resuelve en la red de Dokploy **del mismo servidor**. Si keel corre en otro servidor que la base (p.ej. el keel de Konectus en el servidor OPS y las bases de dev en DEV 1), configura en la base un **host y puerto de conexión** que keel sí alcance: la IP de Tailscale del servidor de la base y el puerto publicado del Postgres (*External Port* en Dokploy). Los DSN que keel escribe siguen usando el host interno, que es lo que ven los servicios del mismo servidor.
+
+### Credenciales de admin (opcionales)
+
+Sin credenciales de admin la base solo se ve. Para gestionar roles, guarda las de un usuario con `SUPERUSER` o `CREATEROLE`:
+
+- **Usar las de Dokploy**: el usuario y la contraseña con que Dokploy creó el Postgres (su superusuario), si `postgres.one` las expone.
+- **Escribirlas** a mano.
+
+Al guardarlas keel prueba la conexión y que puedan crear roles; si no, no guarda nada. Nunca se vuelven a mostrar.
+
+### Crear, rotar y revocar credenciales
+
+En la base, **Nueva credencial**:
+
+1. **Nombre del rol** (minúsculas, números y `_`). keel genera una contraseña de 32 caracteres.
+2. **Acceso**, una fila por schema, con las bases y schemas leídos en vivo con las credenciales de admin:
+   - **Solo lectura**: `USAGE` en el schema y `SELECT` en sus tablas y secuencias.
+   - **Lectura y escritura**: además `INSERT`, `UPDATE`, `DELETE` (no crea ni altera tablas).
+   - **Dueño de un schema nuevo**: keel lo crea con `CREATE SCHEMA … AUTHORIZATION <rol>`; el rol corre ahí sus migraciones. Sin nombre, el schema se llama como el rol.
+
+   En lectura y lectura-escritura keel también cambia los privilegios por defecto del dueño del schema, así las tablas que sus migraciones creen después quedan incluidas.
+3. **DSN**: escribirlo en el env de un scope de keel (variable configurable, por defecto `POSTGRES_DSN`) sin mostrarlo, o mostrarlo **una sola vez**. Si escribirlo falla, keel muestra la contraseña en su lugar. keel no redespliega el servicio: hazlo tú para que lea la variable. En un Compose la variable tiene que llegar al contenedor (`env_file: .env` o `${POSTGRES_DSN}`).
+
+Cada credencial se lista con su acceso y dónde está su DSN. **Rotar** cambia la contraseña (`ALTER ROLE`) y reescribe el DSN del scope vinculado, o muestra la nueva una vez. **Revocar** le quita todo (`REASSIGN OWNED` al admin + `DROP OWNED`) y borra el rol (`DROP ROLE`): sus schemas y datos pasan al admin, no se borran. Desvincular la base no borra roles en Postgres.
+
+keel manda a Postgres la contraseña ya hasheada (verificador SCRAM-SHA-256), así que un Postgres con `log_statement = ddl` no la escribe en su log, y keel no la escribe en los suyos.
 
 ## Cambio de nombres en v0.7.0
 
@@ -427,4 +476,5 @@ El token se crea en Docker Hub → Account settings → Personal access tokens.
 - Application solo con proveedor Docker; Compose solo si la imagen toma el tag de una variable de su Environment.
 - Con `KEEL_API_AUTH=optional` (por defecto), cualquiera que alcance la API puede pedir un deploy con el rol `KEEL_ANONYMOUS_ROLE` (solo se ejecuta si el CI de ese commit pasó). Usa `required` para que los roles apliquen a todos.
 - El worker corre dentro del proceso de Next.js. Con SQLite, una sola réplica por instancia; con Postgres pueden ser varias.
+- Bases de datos: solo Postgres, y keel tiene que alcanzar su puerto (red interna del mismo servidor, Tailscale o un puerto publicado). Se gestionan desde el admin; aún no hay `keel db` en la CLI.
 - En Windows, las carpetas de `~/.keel` se llaman `github.com_<org>` (`:` no es válido en un nombre de archivo).
