@@ -76,7 +76,7 @@ export async function linkDatabaseAction(_state: DatabaseFormState, form: FormDa
       d.now(),
     );
     id = database.id;
-    revalidatePath("/apps");
+    revalidatePath("/databases");
     return { ok: true };
   });
   if (id) redirect(`/databases/${id}`);
@@ -193,6 +193,6 @@ export async function unlinkDatabaseAction(form: FormData): Promise<void> {
   const viewer = await requireMember();
   const d = await deps();
   await unlinkDatabaseAs(d, viewer, field(form, "databaseId"), d.now());
-  revalidatePath("/apps");
-  redirect("/apps");
+  revalidatePath("/databases");
+  redirect("/databases");
 }

@@ -28,6 +28,10 @@ export interface App {
   createdAt: string;
   /** Deploys of its scopes need a second member's approval, unless a scope says otherwise. */
   requireApproval: boolean;
+  /** What it is built with (TypeScript, Go…), as an admin wrote it; null when unknown. */
+  tech: string | null;
+  /** The Docker image its scopes run (`konectus/core-api`, `ghcr.io/org/app`), without a tag; null when unknown. */
+  image: string | null;
 }
 
 export type ScopeKind = "application" | "compose";
@@ -301,6 +305,8 @@ const toApp = (r: Row): App => ({
   repo: r.repo as string,
   createdAt: r.created_at as string,
   requireApproval: Number(r.require_approval ?? 0) === 1,
+  tech: (r.tech as string | null) ?? null,
+  image: (r.image as string | null) ?? null,
 });
 
 function parseHealthCheck(raw: unknown): HealthCheck | null {
@@ -478,6 +484,8 @@ export class Store {
       repo: normalizeRepo(input.repo),
       createdAt: now.toISOString(),
       requireApproval: false,
+      tech: null,
+      image: null,
     };
     await this.db.run("INSERT INTO apps (id, name, repo, ci_token_hash, created_at) VALUES (?, ?, ?, ?, ?)", [
       app.id,
@@ -514,6 +522,10 @@ export class Store {
 
   async setAppRequireApproval(id: string, required: boolean): Promise<void> {
     await this.db.run("UPDATE apps SET require_approval = ? WHERE id = ?", [required ? 1 : 0, id]);
+  }
+
+  async setAppDetails(id: string, details: { tech: string | null; image: string | null }): Promise<void> {
+    await this.db.run("UPDATE apps SET tech = ?, image = ? WHERE id = ?", [details.tech, details.image, id]);
   }
 
   async deleteApp(id: string): Promise<void> {
@@ -870,6 +882,17 @@ export class Store {
     const rows = await this.db.all(
       `SELECT * FROM audit_log ${where} ORDER BY at DESC, ${order} DESC LIMIT ? OFFSET ?`,
       [...params, limit, offset],
+    );
+    return rows.map(toAudit);
+  }
+
+  /** The audit entries of one database project (its `database.*` actions carry its id), newest first. */
+  async listDatabaseAudit(databaseId: string, limit = 50): Promise<AuditEntry[]> {
+    const order = this.db.dialect === "postgres" ? "seq" : "rowid";
+    // The id is a UUID keel generated: no LIKE wildcards in it.
+    const rows = await this.db.all(
+      `SELECT * FROM audit_log WHERE action LIKE 'database.%' AND details LIKE ? ORDER BY at DESC, ${order} DESC LIMIT ?`,
+      [`%"databaseId":"${databaseId}"%`, limit],
     );
     return rows.map(toAudit);
   }
@@ -1298,6 +1321,23 @@ export class Store {
       limit,
     ]);
     return rows.map(toVersion);
+  }
+
+  /** Per repo: how many versions keel has and the newest one (by creation), for the apps list. */
+  async versionSummaries(): Promise<Record<string, { count: number; latest: string; latestAt: string }>> {
+    const rows = await this.db.all(
+      `SELECT v.repo, v.tag, v.created_at, c.n FROM versions v
+       JOIN (SELECT repo, count(*) AS n, max(created_at) AS newest FROM versions GROUP BY repo) c
+         ON c.repo = v.repo AND c.newest = v.created_at
+       ORDER BY v.repo, v.tag DESC`,
+    );
+    const out: Record<string, { count: number; latest: string; latestAt: string }> = {};
+    for (const r of rows) {
+      const repo = r.repo as string;
+      // Two versions created in the same instant: the highest tag wins (the rows come tag DESC).
+      out[repo] ??= { count: Number(r.n), latest: r.tag as string, latestAt: r.created_at as string };
+    }
+    return out;
   }
 
   /**

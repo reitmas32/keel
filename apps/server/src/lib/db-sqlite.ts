@@ -316,7 +316,8 @@ function migrate(db: DatabaseSync): void {
     auto_rollback: "INTEGER NOT NULL DEFAULT 0",
     require_approval: "INTEGER",
   });
-  addColumns("apps", { require_approval: "INTEGER NOT NULL DEFAULT 0" });
+  // v0.17.0: tech and Docker image, shown in the apps list.
+  addColumns("apps", { require_approval: "INTEGER NOT NULL DEFAULT 0", tech: "TEXT", image: "TEXT" });
   // v0.14.0: Slack bot channels post to a channel with a token instead of a webhook URL.
   addColumns("notification_channels", { target: "TEXT", template: "TEXT" });
   addColumns("deploys", {

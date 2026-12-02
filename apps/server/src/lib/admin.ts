@@ -8,6 +8,7 @@ import {
 } from "@keel/shared";
 import { type AuditActor, actorOf, baseRole, can, isAdmin, type Principal, requireRoleOn } from "./access";
 import { createApiToken } from "./api-auth";
+import { parseImage, parseTech } from "./app-overview";
 import { type ApprovalDecision, decideDeploy } from "./approvals";
 import { addScope, createApp, rotateCiToken, scopeSettingsDetails, updateScopeSettings } from "./apps";
 import { queueDeploy } from "./deploys";
@@ -133,6 +134,23 @@ export async function updateScopeAs(
   const updated = await updateScopeSettings(store, scope, settings);
   await record(store, actorOf(p), "scope.update", target, scopeSettingsDetails(settings), now);
   return updated;
+}
+
+/** The tech and Docker image the apps list shows. A maintainer of the app can change them. */
+export async function setAppDetailsAs(
+  store: Store,
+  p: Principal,
+  appId: string,
+  input: { tech: string; image: string },
+  now: Date,
+): Promise<App> {
+  const app = await appOr404(store, appId);
+  requireRoleOn(p, "maintainer", "editar la app", { repo: app.repo });
+  const details = { tech: parseTech(input.tech), image: parseImage(input.image) };
+  if (details.tech === app.tech && details.image === app.image) return app;
+  await store.setAppDetails(app.id, details);
+  await record(store, actorOf(p), "app.update", { repo: app.repo }, details, now);
+  return { ...app, ...details };
 }
 
 /** Whether every scope of the app (unless a scope says otherwise) needs a second member's approval to deploy. */

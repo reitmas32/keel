@@ -10,6 +10,7 @@ import {
   lockScopeAs,
   requestDeployAs,
   rotateCiTokenAs,
+  setAppDetailsAs,
   setAppRequireApprovalAs,
   unlinkScopeAs,
   unlockScopeAs,
@@ -161,6 +162,16 @@ export async function decideDeployAction(
       actor: viewer.member.name,
       detail: deploy.approval?.reason ?? null,
     });
+    revalidatePath(`/apps/${appId}`, "layout");
+    return { ok: true };
+  });
+}
+
+export async function setAppDetailsAction(appId: string, _state: FormState, form: FormData): Promise<FormState> {
+  return attempt(async (viewer) => {
+    const { store, now } = await getContext();
+    await setAppDetailsAs(store, viewer, appId, { tech: field(form, "tech"), image: field(form, "image") }, now());
+    revalidatePath("/apps");
     revalidatePath(`/apps/${appId}`, "layout");
     return { ok: true };
   });
