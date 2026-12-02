@@ -1,5 +1,6 @@
 import { roleAtLeast } from "@keel/shared";
 import { headers } from "next/headers";
+import { TECH_SUGGESTIONS } from "@/lib/app-overview";
 import { getContext } from "@/lib/context";
 import { formatDate } from "@/lib/format";
 import { FreezeDrawer } from "../../../freezes/components";
@@ -8,7 +9,7 @@ import { IconTrash } from "../../../icons";
 import { Card } from "../../../ui";
 import { ConfirmButton } from "../../../ui-client";
 import { deleteAppAction } from "../../actions";
-import { AppApprovalForm, RotateTokenForm } from "../../components";
+import { AppApprovalForm, AppDetailsForm, RotateTokenForm } from "../../components";
 import { AppPage, loadApp } from "../shared";
 
 export default async function SettingsPage({ params }: { params: Promise<{ id: string }> }) {
@@ -39,6 +40,27 @@ export default async function SettingsPage({ params }: { params: Promise<{ id: s
           <dt>Creada</dt>
           <dd>{formatDate(app.createdAt)}</dd>
         </dl>
+      </Card>
+      <Card
+        title="Tecnología e imagen"
+        description="Lo que la lista de apps muestra junto al repo. La imagen enlaza a Docker Hub o a GitHub Packages."
+      >
+        {canMaintain ? (
+          <AppDetailsForm
+            key={`${app.tech}|${app.image}`}
+            appId={app.id}
+            tech={app.tech}
+            image={app.image}
+            suggestions={TECH_SUGGESTIONS}
+          />
+        ) : (
+          <dl className="meta-list">
+            <dt>Tecnología</dt>
+            <dd>{app.tech ?? <span className="muted">sin definir</span>}</dd>
+            <dt>Imagen</dt>
+            <dd>{app.image ? <code>{app.image}</code> : <span className="muted">sin definir</span>}</dd>
+          </dl>
+        )}
       </Card>
       <Card
         title="GitHub Action"

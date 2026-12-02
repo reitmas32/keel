@@ -360,6 +360,8 @@ Crear la app y rotar su token desde la CLI necesita un servidor de keel v0.8.0 o
 
    En un Compose, todos los servicios que usan esa variable se actualizan juntos. Si la variable no está definida en el Environment, keel no despliega y marca el deploy como fallido con el motivo.
 
+6. Opcional: en **Configuración → Tecnología e imagen** escribe con qué está hecha la app (TypeScript, Go…) y su imagen de Docker (`konectus/core-api`, `ghcr.io/org/app`; sin el tag). La lista de **Apps** las muestra junto al repo, con un enlace a Docker Hub o a GitHub Packages, cuántos scopes tiene la app (y si alguno falló, espera aprobación, está desplegando o bloqueado), cuántas versiones tiene en keel y la más nueva, aunque no esté desplegada.
+
 ## Bases de datos
 
 Además de apps (repos), keel puede gestionar las **credenciales de un Postgres o un MongoDB de Dokploy**: crear un usuario por servicio con acceso solo a los schemas (o bases, en MongoDB) que necesita, escribir su DSN en el env de un scope sin que nadie lo vea, rotar su contraseña y revocarlo. Todo queda en **Auditoría** y solo lo hacen los **admins** de keel (los demás miembros ven la base y sus roles, nunca una contraseña).
@@ -378,7 +380,7 @@ Para **rotar la llave**, ponle un id a cada una y la nueva primero: `KEEL_SECRET
 
 ### Vincular un Postgres o un MongoDB
 
-En **Apps → Bases de datos → Vincular base de datos**, pega la URL de la base en Dokploy (`…/services/postgres/<id>` o `…/services/mongo/<id>`) o su id (keel lo busca como Postgres y como MongoDB). keel lee de Dokploy (`postgres.one` / `mongo.one`) su host interno (el `appName`), el puerto (5432 o 27017) y, en Postgres, la base con que se creó.
+En **Bases de datos → Vincular base de datos** (su propia sección del menú), pega la URL de la base en Dokploy (`…/services/postgres/<id>` o `…/services/mongo/<id>`) o su id (keel lo busca como Postgres y como MongoDB). keel lee de Dokploy (`postgres.one` / `mongo.one`) su host interno (el `appName`), el puerto (5432 o 27017) y, en Postgres, la base con que se creó.
 
 **Red: keel tiene que alcanzar el puerto del Postgres.** Por defecto keel se conecta al host interno, que solo resuelve en la red de Dokploy **del mismo servidor**. Si keel corre en otro servidor que la base (p.ej. el keel de Konectus en el servidor OPS y las bases de dev en DEV 1), configura en la base un **host y puerto de conexión** que keel sí alcance: la IP de Tailscale del servidor de la base y el puerto publicado del Postgres (*External Port* en Dokploy). Los DSN que keel escribe siguen usando el host interno, que es lo que ven los servicios del mismo servidor.
 

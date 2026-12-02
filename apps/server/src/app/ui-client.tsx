@@ -9,6 +9,7 @@ import {
   IconBell,
   IconCheck,
   IconCopy,
+  IconDatabase,
   IconKey,
   IconLayers,
   IconRocket,
@@ -20,6 +21,7 @@ import {
 
 const NAV = [
   { href: "/apps", label: "Apps", icon: <IconApps /> },
+  { href: "/databases", label: "Bases de datos", icon: <IconDatabase /> },
   { href: "/tokens", label: "Tokens de API", icon: <IconKey /> },
   { href: "/members", label: "Miembros", icon: <IconUsers />, admin: true },
   { href: "/freezes", label: "Congelamientos", icon: <IconSnowflake />, admin: true },
@@ -33,11 +35,7 @@ export function NavLinks({ admin }: { admin: boolean }) {
   return (
     <ul className="sidebar-nav">
       {NAV.filter((item) => admin || !item.admin).map((item) => {
-        // Database projects live next to the apps.
-        const active =
-          pathname === item.href ||
-          pathname.startsWith(`${item.href}/`) ||
-          (item.href === "/apps" && pathname.startsWith("/databases"));
+        const active = pathname === item.href || pathname.startsWith(`${item.href}/`);
         return (
           <li key={item.href}>
             <Link href={item.href} className="nav-item" aria-current={active ? "page" : undefined}>

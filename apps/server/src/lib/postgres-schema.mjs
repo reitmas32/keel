@@ -354,6 +354,14 @@ export const POSTGRES_MIGRATIONS = [
       "CREATE INDEX IF NOT EXISTS database_roles_database ON database_roles (database_id)",
     ],
   },
+  {
+    version: 11,
+    name: "tecnología e imagen de cada app",
+    statements: [
+      `ALTER TABLE apps ADD COLUMN IF NOT EXISTS tech ${TEXT}`,
+      `ALTER TABLE apps ADD COLUMN IF NOT EXISTS image ${TEXT}`,
+    ],
+  },
 ];
 
 /**

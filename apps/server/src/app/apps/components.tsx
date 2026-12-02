@@ -16,6 +16,7 @@ import {
   rotateTokenAction,
   type ScopeSetting,
   setAppApprovalAction,
+  setAppDetailsAction,
   setScopeSettingAction,
   updateScopeAction,
 } from "./actions";
@@ -407,6 +408,66 @@ export function ScopeSettingsForm({
 }
 
 /** The app-wide default for approvals; each scope can override it. */
+export function AppDetailsForm({
+  appId,
+  tech,
+  image,
+  suggestions,
+}: {
+  appId: string;
+  tech: string | null;
+  image: string | null;
+  suggestions: string[];
+}) {
+  const [state, action, pending] = useActionState<FormState, FormData>(setAppDetailsAction.bind(null, appId), {});
+  return (
+    <form action={action} className="form-grid">
+      <div className="field">
+        <label className="label" htmlFor={`tech-${appId}`}>
+          Tecnología
+        </label>
+        <input
+          id={`tech-${appId}`}
+          className="input"
+          name="tech"
+          defaultValue={tech ?? ""}
+          list="tech-suggestions"
+          maxLength={40}
+          placeholder="TypeScript"
+        />
+        <datalist id="tech-suggestions">
+          {suggestions.map((s) => (
+            <option key={s} value={s} />
+          ))}
+        </datalist>
+      </div>
+      <div className="field">
+        <label className="label" htmlFor={`image-${appId}`}>
+          Imagen de Docker
+        </label>
+        <input
+          id={`image-${appId}`}
+          className="input"
+          name="image"
+          defaultValue={image ?? ""}
+          maxLength={200}
+          placeholder="konectus/core-api o ghcr.io/org/app"
+          spellCheck={false}
+          autoCapitalize="off"
+        />
+        <span className="hint">Sin el tag: keel lo quita si lo pegas.</span>
+      </div>
+      <div className="inline-form">
+        <button type="submit" className="btn btn-outline btn-sm" disabled={pending}>
+          {pending ? "Guardando…" : "Guardar"}
+        </button>
+        {state.ok && <span className="muted small">Guardado.</span>}
+        <FormError error={state.error} />
+      </div>
+    </form>
+  );
+}
+
 export function AppApprovalForm({ appId, requireApproval }: { appId: string; requireApproval: boolean }) {
   const [state, action, pending] = useActionState<FormState, FormData>(setAppApprovalAction.bind(null, appId), {});
   return (

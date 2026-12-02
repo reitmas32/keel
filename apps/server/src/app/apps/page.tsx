@@ -1,155 +1,196 @@
 import Link from "next/link";
+import { type AppOverview, appOverviews, imageUrl, type ScopeAttention } from "@/lib/app-overview";
 import { getContext } from "@/lib/context";
-import { ENGINE_LABELS } from "@/lib/dokploy";
-import { SECRETS_KEY_MISSING } from "@/lib/secrets";
-import { LinkDatabaseForm } from "../databases/components";
-import { IconApps, IconDatabase, IconKey, IconLock, IconRepo, IconServer } from "../icons";
+import { IconApps, LogoDocker, LogoGithub } from "../icons";
 import { requireMember, viewerIsAdmin } from "../session";
-import { DeployBadge, EmptyState, Page, PageHeader, StatusBadge } from "../ui";
+import { Card, EmptyState, Page, PageHeader, When } from "../ui";
 import { CreateAppForm } from "./components";
+
+// One row per app: its tech, how many scopes it has (whatever they are called) and whether one needs attention, its
+// repo and Docker image, how many versions keel has and the newest one, deployed or not.
+
+const ATTENTION: { kind: ScopeAttention; tone: string; one: string; many: (n: number) => string }[] = [
+  { kind: "failed", tone: "error", one: "1 deploy falló", many: (n) => `${n} deploys fallaron` },
+  { kind: "approval", tone: "approval", one: "1 espera aprobación", many: (n) => `${n} esperan aprobación` },
+  { kind: "deploying", tone: "running", one: "1 desplegando", many: (n) => `${n} desplegando` },
+  { kind: "locked", tone: "locked", one: "1 bloqueado", many: (n) => `${n} bloqueados` },
+];
+
+const plural = (n: number, one: string, many: string) => (n === 1 ? `1 ${one}` : `${n} ${many}`);
+
+function ScopeCell({ row }: { row: AppOverview }) {
+  const notes = ATTENTION.filter((a) => row.attention[a.kind]);
+  return (
+    <Link href={`/apps/${row.app.id}/scopes`} className="cell-stack">
+      <span>{plural(row.scopes, "scope", "scopes")}</span>
+      {row.scopes === 0 ? (
+        <span className="muted small">ninguno vinculado</span>
+      ) : notes.length === 0 ? (
+        <span className="muted small">sin novedad</span>
+      ) : (
+        notes.map((a) => {
+          const n = row.attention[a.kind] ?? 0;
+          return (
+            <span key={a.kind} className={`small note-${a.tone}`}>
+              {n === 1 ? a.one : a.many(n)}
+            </span>
+          );
+        })
+      )}
+    </Link>
+  );
+}
+
+function LatestCell({ row }: { row: AppOverview }) {
+  if (!row.latest) return <span className="muted small">todavía no hay</span>;
+  const { tag, createdAt, runningIn } = row.latest;
+  return (
+    <div className="cell-stack">
+      <code>{tag}</code>
+      <span className="muted small">
+        {runningIn === 0
+          ? "sin desplegar"
+          : runningIn === row.scopes
+            ? "en todos sus scopes"
+            : `en ${runningIn} de ${row.scopes} scopes`}{" "}
+        · <When iso={createdAt} />
+      </span>
+    </div>
+  );
+}
 
 export default async function AppsPage() {
   const viewer = await requireMember();
   const admin = viewerIsAdmin(viewer);
-  const { store, keyring } = await getContext();
-  const databases = await store.listDatabases();
-  const roleCounts = await store.countDatabaseRoles();
-  const apps = await Promise.all(
-    (await store.listApps()).map(async (app) => {
-      const scopes = await store.listScopes(app.id);
-      const [last] = await store.listDeploys({ repo: app.repo }, { limit: 1, newestFirst: true });
-      const locks = await Promise.all(scopes.map((s) => store.getScopeLock(s.id)));
-      return {
-        ...app,
-        scopes: scopes.length,
-        locked: locks.filter(Boolean).length,
-        last,
-      };
-    }),
-  );
+  const { store } = await getContext();
+  const rows = await appOverviews(store);
+
+  const totals = ATTENTION.map((a) => ({
+    ...a,
+    n: rows.reduce((sum, r) => sum + (r.attention[a.kind] ?? 0), 0),
+  })).filter((a) => a.n > 0);
+  const scopeCount = rows.reduce((sum, r) => sum + r.scopes, 0);
 
   return (
     <Page crumbs={[{ label: "Apps" }]}>
       <PageHeader
         title="Apps"
-        description="Cada app vincula un repo de GitHub con sus scopes: los servicios de Dokploy a los que puede desplegar, como prod o stg."
+        description="Cada app vincula un repo de GitHub con sus scopes: los servicios de Dokploy a los que puede desplegar."
       />
 
-      <div className="card-grid">
-        {apps.map((app) => (
-          <Link key={app.id} href={`/apps/${app.id}`} className="card app-card">
-            <div className="app-card-head">
-              <div className="stack" style={{ gap: "0.25rem", minWidth: 0 }}>
-                <h2 className="card-title">{app.name}</h2>
-                <span className="muted small" style={{ overflowWrap: "anywhere" }}>
-                  {app.repo}
-                </span>
-              </div>
-              <span className="tile-icon">
-                <IconRepo />
-              </span>
-            </div>
-            <div className="app-card-meta">
-              <span className="meta-item">
-                <IconServer />
-                {app.scopes === 1 ? "1 scope" : `${app.scopes} scopes`}
-              </span>
-              {app.locked > 0 && (
-                <span className="meta-item">
-                  <IconLock />
-                  {app.locked === 1 ? "1 bloqueado" : `${app.locked} bloqueados`}
-                </span>
-              )}
-              {app.last ? (
-                <DeployBadge status={app.last.status} prefix={app.last.tag} />
-              ) : (
-                <StatusBadge tone="idle">sin deploys</StatusBadge>
-              )}
-            </div>
-          </Link>
-        ))}
+      {rows.length > 0 && (
+        <div className="summary-chips">
+          <span className="summary-chip">
+            {plural(rows.length, "app", "apps")} · {plural(scopeCount, "scope", "scopes")}
+          </span>
+          {totals.map((a) => (
+            <span key={a.kind} className={`summary-chip chip-${a.tone}`}>
+              {a.n === 1 ? a.one : a.many(a.n)}
+            </span>
+          ))}
+        </div>
+      )}
 
-        {admin && (
-          <section className="card new-card">
-            <div className="card-header">
-              <div>
-                <h2 className="card-title">Nueva app</h2>
-                <p className="card-description">Pega la URL del repo. Te damos el token para su GitHub Action.</p>
-              </div>
-            </div>
-            <div className="card-content">
-              <CreateAppForm />
-            </div>
-          </section>
-        )}
-      </div>
-      {apps.length === 0 && !admin && (
+      {rows.length > 0 ? (
+        <div className="table-wrap">
+          <table className="table apps-table">
+            <thead>
+              <tr>
+                <th>App</th>
+                <th>Tecnología</th>
+                <th>Scopes</th>
+                <th>Repo</th>
+                <th>Imagen</th>
+                <th>Versiones</th>
+                <th>Última versión</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => {
+                const { app } = row;
+                const attention = Object.keys(row.attention).length > 0;
+                const image = app.image ? imageUrl(app.image) : null;
+                return (
+                  <tr key={app.id} className={attention ? "row-attention" : undefined}>
+                    <td>
+                      <Link href={`/apps/${app.id}`} className="strong-link">
+                        {app.name}
+                      </Link>
+                    </td>
+                    <td>
+                      {app.tech ? (
+                        <span className="tech-pill">{app.tech}</span>
+                      ) : (
+                        <Link href={`/apps/${app.id}/settings`} className="muted small">
+                          definir
+                        </Link>
+                      )}
+                    </td>
+                    <td>
+                      <ScopeCell row={row} />
+                    </td>
+                    <td>
+                      <a
+                        className="logo-link"
+                        href={`https://github.com/${app.repo}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        aria-label={`${app.repo} en GitHub`}
+                      >
+                        <LogoGithub />
+                        <span>{app.repo}</span>
+                      </a>
+                    </td>
+                    <td>
+                      {app.image ? (
+                        image ? (
+                          <a
+                            className="logo-link"
+                            href={image}
+                            target="_blank"
+                            rel="noreferrer"
+                            aria-label={`Imagen ${app.image}`}
+                          >
+                            <LogoDocker />
+                            <code>{app.image}</code>
+                          </a>
+                        ) : (
+                          <span className="logo-link">
+                            <LogoDocker />
+                            <code>{app.image}</code>
+                          </span>
+                        )
+                      ) : (
+                        <Link href={`/apps/${app.id}/settings`} className="muted small">
+                          definir
+                        </Link>
+                      )}
+                    </td>
+                    <td>
+                      <Link href={`/apps/${app.id}/versions`} className="underline-link">
+                        {plural(row.versions, "versión", "versiones")}
+                      </Link>
+                    </td>
+                    <td>
+                      <LatestCell row={row} />
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      ) : (
         <EmptyState icon={<IconApps />} title="Todavía no hay apps">
-          Un admin de keel puede crearlas.
+          {admin ? "Crea la primera abajo." : "Un admin de keel puede crearlas."}
         </EmptyState>
       )}
 
-      <section id="bases-de-datos" className="stack">
-        <div className="page-header">
-          <div>
-            <h2>Bases de datos</h2>
-            <p>
-              Postgres y MongoDB de Dokploy cuyos usuarios gestiona keel: crea credenciales con acceso por schema (o por
-              base, en MongoDB), las escribe en el env de un scope sin mostrarlas, las rota y las revoca.
-            </p>
-          </div>
-        </div>
-        {!keyring && (databases.length > 0 || admin) && (
-          <div className="alert" role="status">
-            <strong className="alert-title">Desactivado</strong>
-            <div>{SECRETS_KEY_MISSING}</div>
-          </div>
-        )}
-        <div className="card-grid">
-          {databases.map((database) => (
-            <Link key={database.id} href={`/databases/${database.id}`} className="card app-card">
-              <div className="app-card-head">
-                <div className="stack" style={{ gap: "0.25rem", minWidth: 0 }}>
-                  <h2 className="card-title">{database.name}</h2>
-                  <span className="muted small" style={{ overflowWrap: "anywhere" }}>
-                    {ENGINE_LABELS[database.engine]} · {database.host}
-                  </span>
-                </div>
-                <span className="tile-icon">
-                  <IconDatabase />
-                </span>
-              </div>
-              <div className="app-card-meta">
-                <span className="meta-item">
-                  <IconKey />
-                  {(roleCounts[database.id] ?? 0) === 1
-                    ? "1 credencial"
-                    : `${roleCounts[database.id] ?? 0} credenciales`}
-                </span>
-                {database.adminUser ? (
-                  <StatusBadge tone="done">admin guardado</StatusBadge>
-                ) : (
-                  <StatusBadge tone="idle">solo lectura</StatusBadge>
-                )}
-              </div>
-            </Link>
-          ))}
-          {admin && keyring && (
-            <section className="card new-card">
-              <div className="card-header">
-                <div>
-                  <h2 className="card-title">Vincular base de datos</h2>
-                  <p className="card-description">Un Postgres o MongoDB de Dokploy, por su URL o id.</p>
-                </div>
-              </div>
-              <div className="card-content">
-                <LinkDatabaseForm />
-              </div>
-            </section>
-          )}
-        </div>
-        {databases.length === 0 && !admin && <p className="hint">Todavía no hay bases de datos vinculadas.</p>}
-      </section>
+      {admin && (
+        <Card title="Nueva app" description="Pega la URL del repo. Te damos el token para su GitHub Action.">
+          <CreateAppForm />
+        </Card>
+      )}
     </Page>
   );
 }
