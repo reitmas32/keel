@@ -370,7 +370,7 @@ describe("database projects", () => {
     );
     expect(result.envError).toMatch(/No se pudo escribir POSTGRES_DSN en konectus-io\/app · api-prod/);
     expect(result.password).toMatch(/^[A-Za-z0-9]{32}$/);
-    expect(result.dsn).toBe(`postgres://${role}:${result.password}@dev-konectus-db-a1:5432/${server.admin.database}`);
+    expect(result.dsn).toBe(`postgresql://${role}:${result.password}@dev-konectus-db-a1:5432/${server.admin.database}`);
 
     if (server.real) {
       const pg = (await import("pg")).default;

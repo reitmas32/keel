@@ -441,6 +441,7 @@ keel db apply pagos roles.json -s dev --owner konectus-io [--map email-connector
 - La contraseña de admin nunca va por argv: se escribe sin eco o llega por `--password-stdin`.
 - `rotate`, `revoke` y `unlink` piden confirmación; sin terminal exigen `-y` (código 32).
 - `keel db access` (o **Accesos** en la fila de la credencial, en el admin) cambia a qué llega un rol sin tocar su contraseña ni su DSN: `--add` da un acceso o cambia el nivel de uno que ya tiene y `--remove` lo quita. Si el rol era dueño de un schema, el schema y sus datos pasan al admin; nada se borra.
+- `+create` en un acceso (`connectors:write+create`, o «Puede crear schemas» en el admin) le da además CREATE en la base: lo necesitan las apps que corren `CREATE SCHEMA IF NOT EXISTS` al arrancar, porque Postgres lo exige aunque el schema ya exista.
 - `--adopt` toma un rol que ya existe en Postgres (creado a mano o por un script) en vez de rechazarlo: keel le pone contraseña nueva y le suma los accesos; los que tenía se conservan.
 - `keel db apply` crea los roles de un catálogo `roles.json`, uno por servicio, cada uno con su DSN en el env del scope `-s` de `<owner>/<service>` (o del repo de `--map`). En el catálogo, `schemas` es nivel `write`, `owns` hace al rol dueño de un schema que ya existe y de lo que tiene (para que migre ahí) y `reads` es SELECT solo en las tablas que nombra. Adopta los roles que ya existen, se salta los que keel ya gestiona y, sin `-y`, muestra el plan y pide confirmación (`--dry-run` solo muestra el plan).
 

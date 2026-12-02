@@ -310,15 +310,24 @@ interface GrantRow {
   tables?: string[];
   /** An owner of a schema that existed before (taken over, or this role's already). */
   existing?: boolean;
+  /** Also CREATE on the database, to create schemas (Postgres). */
+  createSchemas?: boolean;
   /** A row of the role as it is now: an owner's schema name can't change. */
   current?: boolean;
 }
 
-type Grant = { database: string; schema: string; level: Level; tables?: string[]; existing?: boolean };
+type Grant = {
+  database: string;
+  schema: string;
+  level: Level;
+  tables?: string[];
+  existing?: boolean;
+  createSchemas?: boolean;
+};
 
 /** The grants the rows stand for. In MongoDB a row is a database (an owner's may be new, by default named after the role). */
 function grantsOfRows(rows: GrantRow[], mongo: boolean, roleName: string): Grant[] {
-  return rows.map(({ database, schema, level, tables, existing }) =>
+  return rows.map(({ database, schema, level, tables, existing, createSchemas }) =>
     mongo
       ? { database: level === "owner" ? schema || roleName : database, schema: "", level }
       : {
@@ -328,6 +337,7 @@ function grantsOfRows(rows: GrantRow[], mongo: boolean, roleName: string): Grant
           level,
           ...(tables?.length && level !== "owner" ? { tables } : {}),
           ...(existing && level === "owner" ? { existing: true } : {}),
+          ...(createSchemas ? { createSchemas: true } : {}),
         },
   );
 }
@@ -466,6 +476,22 @@ function AccessEditor({
               </p>
             ) : null}
             {!row.tables?.length && <p className="field-hint">{hint}</p>}
+            {!mongo && (
+              <label className="grant-check">
+                <input
+                  type="checkbox"
+                  checked={row.createSchemas === true}
+                  onChange={(e) => update(row.key, { createSchemas: e.target.checked })}
+                />
+                <span>
+                  Puede crear schemas en {row.database || "la base"}
+                  <small>
+                    Para apps que corren <code>CREATE SCHEMA IF NOT EXISTS</code> al arrancar: Postgres lo pide aunque
+                    el schema ya exista. Los schemas que cree serán suyos.
+                  </small>
+                </span>
+              </label>
+            )}
           </div>
         );
       })}
@@ -793,6 +819,7 @@ function EditAccessDialog({
       level: g.level,
       tables: g.tables,
       existing: g.level === "owner" ? true : undefined,
+      createSchemas: g.createSchemas,
       current: true,
     }));
   const nextKey = useRef(grants.length);

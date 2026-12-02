@@ -250,6 +250,7 @@ export default async function DatabasePage({
                                   ? ` (${g.tables.length === 1 ? "1 tabla" : `${g.tables.length} tablas`})`
                                   : ""}{" "}
                                 · {ACCESS_LABELS[g.level]}
+                                {g.createSchemas ? " · crea schemas" : ""}
                               </span>
                             ))}
                           </span>

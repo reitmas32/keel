@@ -458,6 +458,7 @@ pub enum DbCommand {
         role: Option<String>,
         /// Acceso [base.]schema:nivel (read, write sin DELETE, readwrite u owner de un schema nuevo).
         /// En MongoDB es base:nivel (owner: rol dbOwner, la base puede ser nueva).
+        /// Con +create (p. ej. connectors:write+create) también puede crear schemas en la base (CREATE ON DATABASE).
         /// Se puede repetir; sin él se pregunta.
         #[arg(short = 'a', long = "access", value_name = "[BASE.]SCHEMA:NIVEL", value_parser = crate::keel::db::parse_access)]
         access: Vec<crate::keel::db::Access>,
@@ -508,7 +509,7 @@ pub enum DbCommand {
     Access {
         db: String,
         role: String,
-        /// Acceso [base.]schema:nivel a dar; si el schema ya está, cambia su nivel.
+        /// Acceso [base.]schema:nivel[+create] a dar; si el schema ya está, cambia su nivel.
         #[arg(long = "add", value_name = "[BASE.]SCHEMA:NIVEL", value_parser = crate::keel::db::parse_access)]
         add: Vec<crate::keel::db::Access>,
         /// [base.]schema a quitar (en MongoDB, la base). Si el rol era dueño, el schema

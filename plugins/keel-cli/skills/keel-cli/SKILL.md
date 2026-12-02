@@ -2,7 +2,7 @@
 name: keel-cli
 description: Operate releases, database credentials and Dokploy with the keel CLI safely — create, promote, approve and deploy versions through the keel server after CI passes, roll back, freeze scopes, read versions, changes, deploys, status and redacted logs; create, rotate and revoke Postgres and MongoDB users with `keel db`; and change anything else on Dokploy (env, Compose, mounts, new databases, backups, start/stop) only through expiring plans a person approves. Use when the user wants to deploy, ship, promote, approve or roll back a version, freeze deploys, or see what a deploy would change; asks what runs where, whether a service is up, for logs, or why a deploy failed; needs a database user, DSN or password rotation for a service; wants to change an env variable, edit a Compose, add a mount, create a database or backup, start, stop or redeploy on Dokploy; prepare a repo for keel; or when a keel command fails (keel_managed, locked, unauthorized, forbidden, drift, ci_failed) — even without naming keel.
 metadata:
-  version: "0.9.0"
+  version: "0.10.0"
   owner: fundathyon
 ---
 
@@ -213,6 +213,7 @@ keel db schemas <db> --json                  # databases (and Postgres schemas) 
 keel db create <db> <user> -a public:read -a hooks:owner -s <scope> [--env POSTGRES_DSN] --json
 keel db create <db> <user> -a events:readwrite -s <scope> --json   # MongoDB: base:nivel, env MONGO_URL
 keel db access <db> <user> --add <s>:write --remove <s> --json   # change what it reaches (no new password)
+# <s>:write+create also grants CREATE on the database: for apps that run CREATE SCHEMA IF NOT EXISTS at startup
 keel db rotate <db> <user> -y --json         # new password, rewritten in the same scope's env
 keel db revoke <db> <user> -y --json         # drops it (Postgres: what it owns passes to the admin)
 keel db apply <db> roles.json -s <scope> --owner <gh-owner> --dry-run --json   # plan a roles catalog
