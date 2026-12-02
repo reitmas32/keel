@@ -20,6 +20,7 @@ import {
   listMongoDatabases,
   type MongoConnector,
   setMongoUserPassword,
+  setMongoUserRoles,
   validateMongoDatabase,
 } from "./mongo-admin";
 import {
@@ -37,6 +38,7 @@ import {
   type PgConnection,
   type PgConnector,
   setRolePassword,
+  updateRoleGrants,
   validateNewSchemaName,
   validateRoleName,
 } from "./pg-admin";
@@ -166,6 +168,11 @@ interface EngineOps {
     input: { role: string; password: string; grants: DatabaseGrant[]; adopt?: boolean },
   ): Promise<{ warnings: string[]; adopted?: boolean }>;
   setPassword(c: PgConnection, role: string, password: string): Promise<void>;
+  updateGrants(
+    c: PgConnection,
+    role: string,
+    change: { remove: DatabaseGrant[]; add: DatabaseGrant[]; keep: DatabaseGrant[] },
+  ): Promise<{ warnings: string[] }>;
   drop(c: PgConnection, role: string, databases: string[]): Promise<{ existed: boolean }>;
   dsn(c: { user: string; password: string; host: string; port: number; database: string }): string;
 }
@@ -177,6 +184,7 @@ function engineOps(deps: Pick<DatabaseDeps, "pg" | "mongo">, engine: DatabaseEng
       browse: (c) => listMongoDatabases(deps.mongo, c),
       create: (c, input) => createMongoUser(deps.mongo, c, input),
       setPassword: (c, role, password) => setMongoUserPassword(deps.mongo, c, role, password),
+      updateGrants: (c, role, change) => setMongoUserRoles(deps.mongo, c, role, [...change.keep, ...change.add]),
       drop: (c, role) => dropMongoUser(deps.mongo, c, role),
       dsn: buildMongoDsn,
     };
@@ -186,6 +194,7 @@ function engineOps(deps: Pick<DatabaseDeps, "pg" | "mongo">, engine: DatabaseEng
     browse: (c) => listDatabaseObjects(deps.pg, c),
     create: (c, input) => createRole(deps.pg, c, input),
     setPassword: (c, role, password) => setRolePassword(deps.pg, c, role, password),
+    updateGrants: (c, role, change) => updateRoleGrants(deps.pg, c, role, change),
     drop: (c, role, databases) => dropRole(deps.pg, c, role, databases),
     dsn: buildDsn,
   };
@@ -558,6 +567,69 @@ export async function rotateDatabaseRoleAs(
   );
   const updated = (await deps.store.getDatabaseRole(role.id)) as DatabaseRole;
   return { role: updated, warnings: [], ...env, ...(!env.written && { password, dsn }) };
+}
+
+const grantKey = (g: DatabaseGrant) => `${g.database}\u0000${g.schema}`;
+const sameGrant = (a: DatabaseGrant, b: DatabaseGrant) =>
+  a.level === b.level &&
+  Boolean(a.existing) === Boolean(b.existing) &&
+  JSON.stringify([...(a.tables ?? [])].sort()) === JSON.stringify([...(b.tables ?? [])].sort());
+
+/**
+ * Replaces what a managed role can reach with `grants`: keel revokes what was removed or changed and grants what was
+ * added or changed. Removing an owner's schema hands it (and its data) to the admin; nothing is dropped. The password
+ * and the DSN stay as they are.
+ */
+export async function updateDatabaseRoleAccessAs(
+  deps: DatabaseDeps,
+  p: Principal,
+  databaseId: string,
+  roleId: string,
+  input: { grants: NewRoleInput["grants"] },
+  now: Date,
+): Promise<{ role: DatabaseRole; warnings: string[]; changed: boolean }> {
+  requireAdmin(p, "cambiar accesos de credenciales de bases de datos");
+  const keyring = requireKeyring(deps.keyring);
+  const database = await databaseOr404(deps.store, databaseId);
+  const role = await roleOr404(deps.store, database, roleId);
+  const grants = await guarded(async () => parseGrants(input.grants, database.engine));
+  const before = new Map(role.grants.map((g) => [grantKey(g), g]));
+  const after = new Map(grants.map((g) => [grantKey(g), g]));
+  const remove = role.grants.filter((g) => {
+    const next = after.get(grantKey(g));
+    return !next || !sameGrant(g, next);
+  });
+  const add = grants.filter((g) => {
+    const prev = before.get(grantKey(g));
+    return !prev || !sameGrant(prev, g);
+  });
+  const keep = grants.filter((g) => !add.includes(g));
+  if (remove.length === 0 && add.length === 0) return { role, warnings: [], changed: false };
+
+  const admin = await guarded(() => adminConnection(deps.store, keyring, database));
+  const { warnings } = await guarded(() =>
+    engineOps(deps, database.engine).updateGrants(admin, role.roleName, { remove, add, keep }),
+  );
+  // The DSN names the first database the role was given: keep that one first while it is still granted.
+  const first = role.grants[0]?.database;
+  const ordered = [...grants].sort((a, b) => Number(b.database === first) - Number(a.database === first));
+  if (first && !ordered.some((g) => g.database === first)) {
+    warnings.push(
+      `El DSN de ${role.roleName} apunta a ${first}, a la que ya no tiene acceso: rótalo para que apunte a ${ordered[0]?.database}.`,
+    );
+  }
+  await deps.store.setDatabaseRoleGrants(role.id, ordered);
+  const target = role.scopeId ? await scopeTarget(deps.store, role.scopeId).catch(() => undefined) : undefined;
+  await record(
+    deps,
+    actorOf(p),
+    "database.role.update",
+    database,
+    { role: role.roleName, added: add, removed: remove },
+    now,
+    target ? { repo: target.repo, scope: target.scope.alias } : {},
+  );
+  return { role: (await deps.store.getDatabaseRole(role.id)) as DatabaseRole, warnings, changed: true };
 }
 
 /** REVOKE + DROP ROLE in Postgres (what it owns passes to the admin), then forgets it. */

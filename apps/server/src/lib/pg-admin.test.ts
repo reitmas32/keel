@@ -14,6 +14,7 @@ import {
   type PgConnector,
   scramVerifier,
   setRolePassword,
+  updateRoleGrants,
   validateRoleName,
 } from "./pg-admin";
 
@@ -300,6 +301,55 @@ describe("pg-admin against Postgres", () => {
       expect(await roleExists(role)).toBe(true);
     } finally {
       await dropRole(connector, admin, role, [admin.database]).catch(() => {});
+    }
+  });
+
+  it("changes a role's grants: revokes what was removed, grants what was added, hands back an owned schema", async () => {
+    const role = `edit_${suffix}`;
+    const own = `own_${suffix}`;
+    const db = admin.database;
+    await createRole(connector, admin, {
+      role,
+      password: generatePassword(),
+      grants: [
+        { database: db, schema: SCHEMA, level: "readwrite" },
+        { database: db, schema: own, level: "owner" },
+      ],
+    });
+    try {
+      await adminQuery(`CREATE TABLE ${own}.t (id int)`);
+      await adminQuery(`ALTER TABLE ${own}.t OWNER TO ${role}`);
+      // readwrite → write on the shared schema, and the owned schema goes back to the admin.
+      await updateRoleGrants(connector, admin, role, {
+        remove: [
+          { database: db, schema: SCHEMA, level: "readwrite" },
+          { database: db, schema: own, level: "owner" },
+        ],
+        add: [{ database: db, schema: SCHEMA, level: "write" }],
+        keep: [],
+      });
+      const can = (sql: string) => privilege(sql, [role]);
+      expect(await can(`SELECT has_table_privilege($1, '${SCHEMA}.items', 'INSERT') AS ok`)).toBe(true);
+      expect(await can(`SELECT has_table_privilege($1, '${SCHEMA}.items', 'DELETE') AS ok`)).toBe(false);
+      const [owner] = await adminQuery("SELECT pg_get_userbyid(nspowner) AS o FROM pg_namespace WHERE nspname = $1", [
+        own,
+      ]);
+      expect(owner?.o).toBe(admin.user);
+      const [table] = await adminQuery("SELECT tableowner AS o FROM pg_tables WHERE schemaname = $1", [own]);
+      expect(table?.o).toBe(admin.user);
+
+      // Removing the last grant leaves it with nothing on the schema.
+      await updateRoleGrants(connector, admin, role, {
+        remove: [{ database: db, schema: SCHEMA, level: "write" }],
+        add: [{ database: db, schema: own, level: "read" }],
+        keep: [],
+      });
+      expect(await can(`SELECT has_table_privilege($1, '${SCHEMA}.items', 'SELECT') AS ok`)).toBe(false);
+      expect(await can(`SELECT has_schema_privilege($1, '${SCHEMA}', 'USAGE') AS ok`)).toBe(false);
+      expect(await can(`SELECT has_table_privilege($1, '${own}.t', 'SELECT') AS ok`)).toBe(true);
+    } finally {
+      await dropRole(connector, admin, role, [db]).catch(() => {});
+      await adminQuery(`DROP SCHEMA IF EXISTS ${own} CASCADE`).catch(() => {});
     }
   });
 

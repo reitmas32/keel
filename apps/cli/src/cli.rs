@@ -264,7 +264,7 @@ pub enum Command {
     /// Bases de datos: Postgres y MongoDB de Dokploy cuyos usuarios keel crea, rota y revoca.
     #[command(
         visible_alias = "database",
-        after_help = "Ejemplos:\n  keel db link https://dokploy…/services/postgres/<id> --name pagos\n  keel db admin pagos --from-dokploy\n  keel db create pagos webhooks_dev --access public:read --access hooks:owner -s dev --env POSTGRES_DSN\n  keel db create pagos reportes --access konectus.public:read   (muestra el DSN una vez)\n  keel db apply pagos roles.json -s dev --owner konectus-io   (los roles de un catálogo)\n  keel db rotate pagos webhooks_dev -y\n  keel db create eventos hooks -a eventos:readwrite -a hooks:owner -s dev   (MongoDB: base:nivel, DSN en MONGO_URL)\n\nLas contraseñas las genera keel; solo se muestran una vez y nunca pasan por argv.\nCambiar algo exige ser admin de keel y KEEL_SECRETS_KEY en el servidor."
+        after_help = "Ejemplos:\n  keel db link https://dokploy…/services/postgres/<id> --name pagos\n  keel db admin pagos --from-dokploy\n  keel db create pagos webhooks_dev --access public:read --access hooks:owner -s dev --env POSTGRES_DSN\n  keel db create pagos reportes --access konectus.public:read   (muestra el DSN una vez)\n  keel db apply pagos roles.json -s dev --owner konectus-io   (los roles de un catálogo)\n  keel db access pagos webhooks_dev --add reportes:read --remove hooks\n  keel db rotate pagos webhooks_dev -y\n  keel db create eventos hooks -a eventos:readwrite -a hooks:owner -s dev   (MongoDB: base:nivel, DSN en MONGO_URL)\n\nLas contraseñas las genera keel; solo se muestran una vez y nunca pasan por argv.\nCambiar algo exige ser admin de keel y KEEL_SECRETS_KEY en el servidor."
     )]
     Db {
         #[command(subcommand)]
@@ -501,6 +501,20 @@ pub enum DbCommand {
         dry_run: bool,
         #[arg(short = 'y', long)]
         yes: bool,
+    },
+    /// Cambia a qué llega un rol que keel gestiona: --add da (o cambia el nivel de) un
+    /// acceso y --remove lo quita. Sin ninguno, muestra sus accesos. La contraseña y el
+    /// DSN no cambian.
+    Access {
+        db: String,
+        role: String,
+        /// Acceso [base.]schema:nivel a dar; si el schema ya está, cambia su nivel.
+        #[arg(long = "add", value_name = "[BASE.]SCHEMA:NIVEL", value_parser = crate::keel::db::parse_access)]
+        add: Vec<crate::keel::db::Access>,
+        /// [base.]schema a quitar (en MongoDB, la base). Si el rol era dueño, el schema
+        /// y sus datos pasan al admin; nada se borra.
+        #[arg(long = "remove", value_name = "[BASE.]SCHEMA")]
+        remove: Vec<String>,
     },
     /// Nueva contraseña para un rol: va a su scope o se muestra una vez.
     Rotate {
@@ -780,6 +794,17 @@ pub async fn run(cli: Cli) -> Result<()> {
                     dry_run,
                     yes,
                 }),
+                DbCommand::Access {
+                    db,
+                    role,
+                    add,
+                    remove,
+                } => DbAction::Access {
+                    db,
+                    role,
+                    add,
+                    remove,
+                },
                 DbCommand::Rotate { db, role, yes } => DbAction::Rotate { db, role, yes },
                 DbCommand::Revoke { db, role, yes } => DbAction::Revoke { db, role, yes },
             };

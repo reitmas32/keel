@@ -16,6 +16,7 @@ import {
   setDatabaseAdminAs,
   unlinkDatabaseAs,
   updateDatabaseAs,
+  updateDatabaseRoleAccessAs,
 } from "./databases";
 import { ApiError } from "./errors";
 import { authed, parseBody } from "./handlers";
@@ -41,19 +42,21 @@ const adminSchema = z.discriminatedUnion("source", [
   z.object({ source: z.literal("dokploy") }),
   z.object({ source: z.literal("manual"), user: z.string(), password: z.string() }),
 ]);
+const grantsSchema = z
+  .array(
+    z.object({
+      database: z.string().optional(),
+      schema: z.string(),
+      level: z.string(),
+      tables: z.array(z.string()).optional(),
+      existing: z.boolean().optional(),
+    }),
+  )
+  .min(1, "elige al menos un acceso");
+
 const roleSchema = z.object({
   roleName: z.string().min(1),
-  grants: z
-    .array(
-      z.object({
-        database: z.string().optional(),
-        schema: z.string(),
-        level: z.string(),
-        tables: z.array(z.string()).optional(),
-        existing: z.boolean().optional(),
-      }),
-    )
-    .min(1, "elige al menos un acceso"),
+  grants: grantsSchema,
   adopt: z.boolean().optional(),
   scopeId: z.string().optional(),
   repo: z.string().optional(),
@@ -166,6 +169,14 @@ async function scopeIdOf(store: Store, body: z.infer<typeof roleSchema>): Promis
   return scope.id;
 }
 
+/** In MongoDB an access is a database: `pagos:readwrite` names it in `schema` (the CLI's `[base.]schema`). */
+const grantsFor = (database: DatabaseProject, grants: z.infer<typeof grantsSchema>) =>
+  grants.map((g) =>
+    database.engine === "mongo"
+      ? { database: g.database?.trim() || g.schema, schema: g.database?.trim() ? g.schema : "", level: g.level }
+      : { ...g, database: g.database?.trim() || database.databaseName },
+  );
+
 /** A role with its new password: shown once, so it must not be cached anywhere on the way. */
 const secretResponse = async (store: Store, result: RoleSecretResult, status = 200) => {
   const [role] = await rolesInfo(store, [result.role]);
@@ -269,12 +280,7 @@ export const databaseHandlers = {
         database.id,
         {
           roleName: body.roleName,
-          // In MongoDB an access is a database: `pagos:readwrite` names it in `schema` (the CLI's `[base.]schema`).
-          grants: body.grants.map((g) =>
-            database.engine === "mongo"
-              ? { database: g.database?.trim() || g.schema, schema: g.database?.trim() ? g.schema : "", level: g.level }
-              : { ...g, database: g.database?.trim() || database.databaseName },
-          ),
+          grants: grantsFor(database, body.grants),
           adopt: body.adopt,
           scopeId: await scopeIdOf(ctx.store, body),
           envVariable: body.envVariable ?? null,
@@ -291,6 +297,24 @@ export const databaseHandlers = {
       const role = await resolveRole(ctx.store, database, roleRef);
       const result = await rotateDatabaseRoleAs(depsOf(ctx, caller), caller, database.id, role.id, ctx.now());
       return secretResponse(ctx.store, result);
+    }),
+
+  updateRole: (ctx: AppContext, request: Request, ref: string, roleRef: string) =>
+    authed(ctx, request, async (caller) => {
+      requireReader(caller);
+      const body = await parseBody(request, z.object({ grants: grantsSchema }));
+      const database = await resolveDatabase(ctx.store, ref);
+      const role = await resolveRole(ctx.store, database, roleRef);
+      const result = await updateDatabaseRoleAccessAs(
+        depsOf(ctx, caller),
+        caller,
+        database.id,
+        role.id,
+        { grants: grantsFor(database, body.grants) },
+        ctx.now(),
+      );
+      const [info] = await rolesInfo(ctx.store, [result.role]);
+      return Response.json({ role: info, warnings: result.warnings, changed: result.changed });
     }),
 
   revokeRole: (ctx: AppContext, request: Request, ref: string, roleRef: string) =>

@@ -8,7 +8,7 @@ import { formatDate } from "@/lib/format";
 import { ACCESS_LABELS } from "@/lib/pg-admin";
 import { SECRETS_KEY_MISSING } from "@/lib/secrets";
 import type { AuditEntry, DatabaseRole } from "@/lib/store";
-import { IconDatabase, IconExternal, IconPlus, IconTrash } from "../../icons";
+import { IconDatabase, IconExternal, IconTrash } from "../../icons";
 import { requireMember, viewerIsAdmin } from "../../session";
 import { Card, EmptyState, Page, StatusBadge, When } from "../../ui";
 import { ConfirmButton } from "../../ui-client";
@@ -17,7 +17,7 @@ import {
   AdminCredentialsForm,
   DatabaseSettingsForm,
   ManagedRoleRow,
-  NewRoleForm,
+  NewRoleDialog,
   type ScopeOption,
 } from "../components";
 
@@ -128,10 +128,14 @@ export default async function DatabasePage({
           </div>
         </div>
         {manageable && (
-          <Link href={`/databases/${database.id}?tab=credenciales#nueva-credencial`} className="btn">
-            <IconPlus />
-            Nueva credencial
-          </Link>
+          <NewRoleDialog
+            databaseId={database.id}
+            engine={database.engine}
+            objects={objects}
+            scopes={scopes}
+            defaultDatabase={database.databaseName}
+            browseError={browseError}
+          />
         )}
       </div>
 
@@ -207,7 +211,7 @@ export default async function DatabasePage({
         <div className="stack">
           {roles.length === 0 ? (
             <EmptyState icon={<IconDatabase />} title="Sin credenciales">
-              {manageable ? "Crea la primera abajo." : "Todavía no hay roles gestionados por keel."}
+              {manageable ? "Crea la primera con «Nueva credencial»." : "Todavía no hay roles gestionados por keel."}
             </EmptyState>
           ) : (
             <div className="table-wrap">
@@ -273,6 +277,11 @@ export default async function DatabasePage({
                         roleId={role.id}
                         roleName={role.roleName}
                         writesTo={target}
+                        access={
+                          browseError
+                            ? undefined
+                            : { grants: role.grants, objects, defaultDatabase: database.databaseName }
+                        }
                       >
                         {cells}
                       </ManagedRoleRow>
@@ -286,32 +295,6 @@ export default async function DatabasePage({
           )}
           {/* ROLE_RESULT_SLOT of components.tsx: a rotation shows its result here. */}
           <div id="role-result-slot" />
-          {manageable && (
-            <section id="nueva-credencial">
-              <Card
-                title="Nueva credencial"
-                description={
-                  mongo
-                    ? "Un usuario de MongoDB con su contraseña generada por keel y un rol en cada base que elijas."
-                    : "Un rol de Postgres con su contraseña generada por keel y acceso a los schemas que elijas."
-                }
-              >
-                {browseError ? (
-                  <p className="error" role="alert">
-                    {browseError}
-                  </p>
-                ) : (
-                  <NewRoleForm
-                    databaseId={database.id}
-                    engine={database.engine}
-                    objects={objects}
-                    scopes={scopes}
-                    defaultDatabase={database.databaseName}
-                  />
-                )}
-              </Card>
-            </section>
-          )}
         </div>
       )}
 

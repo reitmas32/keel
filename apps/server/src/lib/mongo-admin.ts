@@ -159,6 +159,21 @@ export async function createMongoUser(
   });
 }
 
+/** Replaces the user's roles with one per database in `grants`. */
+export async function setMongoUserRoles(
+  connector: MongoConnector,
+  connection: PgConnection,
+  role: string,
+  grants: DatabaseGrant[],
+): Promise<{ warnings: string[] }> {
+  return withSession(connector, connection, async (session) => {
+    const existing = await session.command("admin", { usersInfo: { user: role, db: "admin" } });
+    if ((existing.users ?? []).length === 0) throw new PgAdminError(`El usuario ${role} ya no existe en MongoDB.`, 404);
+    await session.command("admin", { updateUser: role, roles: roleList(grants) });
+    return { warnings: [] };
+  });
+}
+
 export async function setMongoUserPassword(
   connector: MongoConnector,
   connection: PgConnection,

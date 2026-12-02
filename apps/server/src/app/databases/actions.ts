@@ -9,12 +9,14 @@ import {
   createDatabaseRoleAs,
   type DatabaseDeps,
   linkDatabaseAs,
+  type NewRoleInput,
   type RoleSecretResult,
   revokeDatabaseRoleAs,
   rotateDatabaseRoleAs,
   setDatabaseAdminAs,
   unlinkDatabaseAs,
   updateDatabaseAs,
+  updateDatabaseRoleAccessAs,
 } from "@/lib/databases";
 import { ApiError } from "@/lib/errors";
 import { rejectedAction } from "@/lib/log";
@@ -150,6 +152,30 @@ export async function createRoleAction(
     );
     revalidatePath(`/databases/${databaseId}`);
     return secretState(result, `Rol ${result.role.roleName} creado.`);
+  });
+}
+
+export async function updateRoleAccessAction(
+  databaseId: string,
+  roleId: string,
+  _state: DatabaseFormState,
+  form: FormData,
+): Promise<DatabaseFormState> {
+  return attempt(async (viewer) => {
+    const d = await deps();
+    let grants: NewRoleInput["grants"];
+    try {
+      grants = JSON.parse(String(form.get("grants") ?? "[]"));
+    } catch {
+      throw new ApiError(400, "Accesos inválidos.");
+    }
+    const result = await updateDatabaseRoleAccessAs(d, viewer, databaseId, roleId, { grants }, d.now());
+    revalidatePath(`/databases/${databaseId}`);
+    return {
+      ok: true,
+      notice: result.changed ? `Accesos de ${result.role.roleName} actualizados.` : "Sin cambios.",
+      warnings: result.warnings,
+    };
   });
 }
 

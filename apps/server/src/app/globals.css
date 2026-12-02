@@ -3,33 +3,34 @@
  * Colors are HSL triplets used as hsl(var(--x)) or hsl(var(--x) / alpha). Dark is the default theme.
  */
 :root {
-  --background: 240 10% 3.9%;
-  --foreground: 0 0% 98%;
-  --card: 240 10% 3.9%;
-  --card-foreground: 0 0% 98%;
-  --popover: 240 10% 3.9%;
-  --popover-foreground: 0 0% 98%;
-  --primary: 0 0% 98%;
+  /* A soft charcoal rather than near-black: surfaces step up in lightness (page, card, popover). */
+  --background: 240 5% 10.5%;
+  --foreground: 0 0% 96%;
+  --card: 240 5% 12.5%;
+  --card-foreground: 0 0% 96%;
+  --popover: 240 5% 14%;
+  --popover-foreground: 0 0% 96%;
+  --primary: 0 0% 96%;
   --primary-foreground: 240 5.9% 10%;
-  --secondary: 240 3.7% 15.9%;
-  --secondary-foreground: 0 0% 98%;
-  --muted: 240 3.7% 15.9%;
-  --muted-foreground: 240 5% 64.9%;
-  --accent: 240 3.7% 15.9%;
-  --accent-foreground: 0 0% 98%;
+  --secondary: 240 4% 19%;
+  --secondary-foreground: 0 0% 96%;
+  --muted: 240 4% 19%;
+  --muted-foreground: 240 5% 66%;
+  --accent: 240 4% 20%;
+  --accent-foreground: 0 0% 96%;
   --destructive: 0 62.8% 30.6%;
   --destructive-foreground: 0 0% 98%;
-  --border: 240 3.7% 15.9%;
-  --input: 240 3.7% 15.9%;
+  --border: 240 4% 21%;
+  --input: 240 4% 24%;
   --ring: 240 4.9% 83.9%;
   --radius: 0.5rem;
 
-  --sidebar: 240 5.9% 10%;
+  --sidebar: 240 5% 8.5%;
   --sidebar-foreground: 240 4.8% 95.9%;
   --sidebar-muted: 240 5% 64.9%;
-  --sidebar-accent: 240 3.7% 15.9%;
+  --sidebar-accent: 240 4% 17%;
   --sidebar-accent-foreground: 240 4.8% 95.9%;
-  --sidebar-border: 240 3.7% 15.9%;
+  --sidebar-border: 240 4% 16%;
 
   /* Status tints: a translucent background plus a readable text tone. */
   --done: 142 71% 45%;
@@ -935,7 +936,7 @@ a.badge:hover {
 }
 
 .dialog::backdrop {
-  background: rgb(0 0 0 / 0.7);
+  background: rgb(0 0 0 / 0.55);
 }
 
 .dialog-header {
@@ -2736,4 +2737,29 @@ button.template-var:hover {
     flex-direction: column;
     align-items: stretch;
   }
+}
+
+/* A centered modal for a long form (a new credential, a role's accesses): head and foot fixed, the body scrolls. */
+.dialog.modal-lg {
+  width: min(56rem, calc(100vw - 2rem));
+  max-height: calc(100dvh - 4rem);
+  padding: 0;
+  overflow: hidden;
+}
+
+.dialog.modal-lg[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.dialog.modal-lg .cred-step {
+  grid-template-columns: 11rem minmax(0, 1fr);
+}
+
+.dialog.modal-lg .cred-step:first-child {
+  padding-top: 0;
+}
+
+.dialog.modal-lg .cred-footer {
+  padding-top: 1rem;
 }
