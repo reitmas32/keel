@@ -4,6 +4,7 @@
 pub mod api;
 pub mod commands;
 pub mod config;
+pub mod db;
 pub mod git;
 pub mod github;
 pub mod init;

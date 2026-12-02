@@ -408,6 +408,30 @@ Cada credencial se lista con su acceso y dónde está su DSN. **Rotar** cambia l
 
 keel manda a Postgres la contraseña ya hasheada (verificador SCRAM-SHA-256), así que un Postgres con `log_statement = ddl` no la escribe en su log, y keel no la escribe en los suyos.
 
+### Desde la CLI: `keel db`
+
+Lo mismo desde la terminal, contra la API de keel (`/api/databases`) con tu token personal. Leer basta con ser miembro (viewer o más); cambiar algo exige ser admin de keel. Cada cambio queda en Auditoría con `via: api` y el nombre del token. La CLI nunca se conecta a Postgres.
+
+```bash
+keel db list                                             # bases vinculadas, su admin y cuántas credenciales
+keel db show shop/production/pg                          # por nombre o id: conexión, admin y credenciales
+keel db link https://dokploy…/services/postgres/<id> --name pagos [--connect-host 100.64.0.9 --connect-port 5433]
+keel db set pagos --connect-host ""                      # vacío quita el host de conexión
+keel db admin pagos --from-dokploy                       # o --user postgres (contraseña sin eco) …
+printf '%s\n' "$PG_ADMIN" | keel db admin pagos --user postgres --password-stdin
+keel db admin pagos --forget
+keel db schemas pagos                                    # bases y schemas que ve el admin, en vivo
+keel db create pagos webhooks_dev -a public:read -a hooks:owner -s dev [--env POSTGRES_DSN] [--repo owner/nombre]
+keel db create pagos reportes -a konectus.public:read    # sin -s: muestra contraseña y DSN una vez
+keel db rotate pagos webhooks_dev -y
+keel db revoke pagos webhooks_dev -y
+```
+
+- `--access` / `-a` es `[base.]schema:nivel`, con nivel `read`, `readwrite` u `owner` (un schema nuevo, suyo); sin base, la de la base vinculada. En una terminal, sin `-a`, se eligen de la lista en vivo.
+- Con `-s` el DSN va al env de ese scope del repo de esta carpeta (o de `--repo`) y no se muestra; sin `-s`, o si escribirlo falla, la contraseña y el DSN se muestran una vez (también en `--json`).
+- La contraseña de admin nunca va por argv: se escribe sin eco o llega por `--password-stdin`.
+- `rotate`, `revoke` y `unlink` piden confirmación; sin terminal exigen `-y` (código 32).
+
 ## Cambio de nombres en v0.7.0
 
 Hasta v0.6.0 el servidor llamaba **scope** al repo vinculado y **servicio** a cada destino de deploy, al revés que la CLI. Desde v0.7.0 el servidor usa los mismos nombres que la CLI:
@@ -476,5 +500,5 @@ El token se crea en Docker Hub → Account settings → Personal access tokens.
 - Application solo con proveedor Docker; Compose solo si la imagen toma el tag de una variable de su Environment.
 - Con `KEEL_API_AUTH=optional` (por defecto), cualquiera que alcance la API puede pedir un deploy con el rol `KEEL_ANONYMOUS_ROLE` (solo se ejecuta si el CI de ese commit pasó). Usa `required` para que los roles apliquen a todos.
 - El worker corre dentro del proceso de Next.js. Con SQLite, una sola réplica por instancia; con Postgres pueden ser varias.
-- Bases de datos: solo Postgres, y keel tiene que alcanzar su puerto (red interna del mismo servidor, Tailscale o un puerto publicado). Se gestionan desde el admin; aún no hay `keel db` en la CLI.
+- Bases de datos: solo Postgres, y keel tiene que alcanzar su puerto (red interna del mismo servidor, Tailscale o un puerto publicado). Se gestionan desde el admin o con `keel db`.
 - En Windows, las carpetas de `~/.keel` se llaman `github.com_<org>` (`:` no es válido en un nombre de archivo).

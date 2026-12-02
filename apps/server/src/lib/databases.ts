@@ -36,6 +36,8 @@ export interface DatabaseDeps {
   /** Null without KEEL_SECRETS_KEY: database projects are off. */
   keyring: Keyring | null;
   pg: PgConnector;
+  /** How the change reached keel, for the audit log: `{via: "admin"}` (the default) or `{via: "api", token}`. */
+  via?: { via: "admin" | "api"; token?: string };
 }
 
 const adminContext = (id: string) => `database:${id}:admin`;
@@ -66,7 +68,7 @@ async function guarded<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 const record = (
-  store: Store,
+  deps: Pick<DatabaseDeps, "store" | "via">,
   actor: AuditActor,
   action: string,
   database: DatabaseProject,
@@ -74,14 +76,14 @@ const record = (
   now: Date,
   target: { repo?: string; scope?: string } = {},
 ) =>
-  store.recordAudit(
+  deps.store.recordAudit(
     {
       actor: actor.name,
       actorMemberId: actor.memberId,
       action,
       repo: target.repo ?? null,
       scope: target.scope ?? null,
-      details: { database: database.name, databaseId: database.id, ...details, via: "admin" },
+      details: { database: database.name, databaseId: database.id, ...details, ...(deps.via ?? { via: "admin" }) },
     },
     now,
   );
@@ -166,7 +168,7 @@ export async function linkDatabaseAs(
     now,
   );
   await record(
-    deps.store,
+    deps,
     actorOf(p),
     "database.link",
     database,
@@ -191,7 +193,7 @@ export async function updateDatabaseAs(
     connectPort: parsePort(input.connectPort),
   };
   await deps.store.updateDatabaseConnection(database.id, change);
-  await record(deps.store, actorOf(p), "database.update", database, change, now);
+  await record(deps, actorOf(p), "database.update", database, change, now);
 }
 
 /** Forgets the project and its credentials in keel. The roles stay in Postgres: revoke them first to drop them. */
@@ -200,7 +202,7 @@ export async function unlinkDatabaseAs(deps: DatabaseDeps, p: Principal, databas
   const database = await databaseOr404(deps.store, databaseId);
   const roles = await deps.store.listDatabaseRoles(database.id);
   await deps.store.deleteDatabase(database.id);
-  await record(deps.store, actorOf(p), "database.unlink", database, { rolesKept: roles.map((r) => r.roleName) }, now);
+  await record(deps, actorOf(p), "database.unlink", database, { rolesKept: roles.map((r) => r.roleName) }, now);
 }
 
 // --- admin credentials ---
@@ -243,7 +245,7 @@ export async function setDatabaseAdminAs(
     checkedAt: now,
   });
   await record(
-    deps.store,
+    deps,
     actorOf(p),
     "database.admin.set",
     database,
@@ -257,7 +259,7 @@ export async function clearDatabaseAdminAs(deps: DatabaseDeps, p: Principal, dat
   requireAdmin(p, "borrar credenciales de bases de datos");
   const database = await databaseOr404(deps.store, databaseId);
   await deps.store.setDatabaseAdmin(database.id, null);
-  await record(deps.store, actorOf(p), "database.admin.clear", database, { user: database.adminUser }, now);
+  await record(deps, actorOf(p), "database.admin.clear", database, { user: database.adminUser }, now);
 }
 
 /** The databases and schemas the admin sees, live, for the new credential form. */
@@ -383,7 +385,7 @@ export async function createDatabaseRoleAs(
   const dsn = dsnFor(database, role, password);
   const env = target ? await writeDsn(deps.dokploy, target, variable, dsn) : {};
   await record(
-    deps.store,
+    deps,
     actorOf(p),
     "database.role.create",
     database,
@@ -416,7 +418,7 @@ export async function rotateDatabaseRoleAs(
   const dsn = dsnFor(database, role, password);
   const env = target && role.envVariable ? await writeDsn(deps.dokploy, target, role.envVariable, dsn) : {};
   await record(
-    deps.store,
+    deps,
     actorOf(p),
     "database.role.rotate",
     database,
@@ -446,7 +448,7 @@ export async function revokeDatabaseRoleAs(
   await deps.store.deleteDatabaseRole(role.id);
   const target = role.scopeId ? await scopeTarget(deps.store, role.scopeId).catch(() => undefined) : undefined;
   await record(
-    deps.store,
+    deps,
     actorOf(p),
     "database.role.revoke",
     database,
