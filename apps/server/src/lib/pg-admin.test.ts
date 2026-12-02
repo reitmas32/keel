@@ -221,6 +221,88 @@ describe("pg-admin against Postgres", () => {
     expect(await roleExists(failing)).toBe(false);
   });
 
+  it("writes without DELETE, reads only the tables named, and takes over an existing schema", async () => {
+    const role = `svc_app_${suffix}`;
+    const owned = `owned_${suffix}`;
+    await adminQuery(`CREATE SCHEMA ${owned}`);
+    await adminQuery(`CREATE TABLE ${owned}.events (id serial PRIMARY KEY)`);
+    await adminQuery(`CREATE TABLE ${SCHEMA}.secret (id int)`);
+    try {
+      await createRole(connector, admin, {
+        role,
+        password: generatePassword(),
+        grants: [
+          { database: admin.database, schema: SCHEMA, level: "read", tables: ["items"] },
+          { database: admin.database, schema: owned, level: "owner", existing: true },
+        ],
+      });
+      const can = (sql: string) => privilege(sql, [role]);
+      expect(await can(`SELECT has_table_privilege($1, '${SCHEMA}.items', 'SELECT') AS ok`)).toBe(true);
+      expect(await can(`SELECT has_table_privilege($1, '${SCHEMA}.secret', 'SELECT') AS ok`)).toBe(false);
+      expect(await can(`SELECT has_table_privilege($1, '${SCHEMA}.items', 'INSERT') AS ok`)).toBe(false);
+      const [schemaOwner] = await adminQuery(
+        "SELECT pg_get_userbyid(nspowner) AS o FROM pg_namespace WHERE nspname = $1",
+        [owned],
+      );
+      expect(schemaOwner?.o).toBe(role);
+      const [tableOwner] = await adminQuery("SELECT tableowner AS o FROM pg_tables WHERE schemaname = $1", [owned]);
+      expect(tableOwner?.o).toBe(role);
+      await dropRole(connector, admin, role, [admin.database]);
+
+      const writer = `svc_w_${suffix}`;
+      await createRole(connector, admin, {
+        role: writer,
+        password: generatePassword(),
+        grants: [{ database: admin.database, schema: SCHEMA, level: "write" }],
+      });
+      const w = (sql: string) => privilege(sql, [writer]);
+      expect(await w(`SELECT has_table_privilege($1, '${SCHEMA}.items', 'SELECT, INSERT, UPDATE') AS ok`)).toBe(true);
+      expect(await w(`SELECT has_table_privilege($1, '${SCHEMA}.items', 'DELETE') AS ok`)).toBe(false);
+      expect(await w(`SELECT has_sequence_privilege($1, '${SCHEMA}.items_id_seq', 'USAGE') AS ok`)).toBe(true);
+      await dropRole(connector, admin, writer, [admin.database]);
+
+      // A table that isn't there fails the whole role.
+      await expect(
+        createRole(connector, admin, {
+          role: writer,
+          password: generatePassword(),
+          grants: [{ database: admin.database, schema: SCHEMA, level: "read", tables: ["nope"] }],
+        }),
+      ).rejects.toThrow(/nope no existe/);
+      expect(await roleExists(writer)).toBe(false);
+    } finally {
+      await adminQuery(`DROP SCHEMA IF EXISTS ${owned} CASCADE`).catch(() => {});
+      await adminQuery(`DROP TABLE IF EXISTS ${SCHEMA}.secret`).catch(() => {});
+    }
+  });
+
+  it("adopts a role made outside keel only when asked, and leaves it in place if a grant fails", async () => {
+    const role = `adopt_${suffix}`;
+    await adminQuery(`CREATE ROLE ${role} LOGIN PASSWORD 'old-password'`);
+    try {
+      const grants = [{ database: admin.database, schema: SCHEMA, level: "read" as const }];
+      await expect(createRole(connector, admin, { role, password: generatePassword(), grants })).rejects.toThrow(
+        /ya existe/,
+      );
+      const result = await createRole(connector, admin, { role, password: generatePassword(), grants, adopt: true });
+      expect(result.adopted).toBe(true);
+      expect(result.warnings[0]).toMatch(/ya existía/);
+      expect(await privilege(`SELECT has_table_privilege($1, '${SCHEMA}.items', 'SELECT') AS ok`, [role])).toBe(true);
+
+      await expect(
+        createRole(connector, admin, {
+          role,
+          password: generatePassword(),
+          grants: [{ database: admin.database, schema: "no_such_schema", level: "read" }],
+          adopt: true,
+        }),
+      ).rejects.toThrow(/no existe/);
+      expect(await roleExists(role)).toBe(true);
+    } finally {
+      await dropRole(connector, admin, role, [admin.database]).catch(() => {});
+    }
+  });
+
   it("explains a Postgres keel can't reach", async () => {
     if (!DSN) return;
     await expect(checkAdmin(nodePgConnector, { ...admin, host: "127.0.0.1", port: 1 })).rejects.toThrow(

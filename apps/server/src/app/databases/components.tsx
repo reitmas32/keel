@@ -14,7 +14,7 @@ import {
   updateDatabaseAction,
 } from "./actions";
 
-type Level = "read" | "readwrite" | "owner";
+type Level = "read" | "write" | "readwrite" | "owner";
 
 type Engine = "postgres" | "mongo";
 
@@ -34,6 +34,11 @@ const MONGO_LEVELS: { value: Level; label: string; hint: string }[] = [
 
 const LEVELS: { value: Level; label: string; hint: string }[] = [
   { value: "read", label: "Solo lectura", hint: "SELECT en sus tablas, también las que se creen después." },
+  {
+    value: "write",
+    label: "Sin borrar",
+    hint: "SELECT, INSERT y UPDATE: lo que suele necesitar una app. Ni DELETE ni cambios al schema.",
+  },
   {
     value: "readwrite",
     label: "Lectura y escritura",
@@ -364,7 +369,12 @@ export function NewRoleForm({
   );
 
   const scopeLabel = scopes.find((s) => s.id === scopeId)?.label;
-  const levelWord = { read: "lectura en", readwrite: "lectura y escritura en", owner: "dueño de" } as const;
+  const levelWord = {
+    read: "lectura en",
+    write: "escritura sin borrar en",
+    readwrite: "lectura y escritura en",
+    owner: "dueño de",
+  } as const;
   const summary = grants
     .filter((g) => g.database && (mongo || g.schema))
     .map((g) => `${levelWord[g.level]} ${mongo ? g.database : `${g.database}.${g.schema}`}`);

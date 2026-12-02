@@ -40,7 +40,13 @@ export const nodeMongoConnector: MongoConnector = async (c) => {
 };
 
 /** The built-in role each access level gets on its database. */
-export const MONGO_ROLES: Record<AccessLevel, string> = { read: "read", readwrite: "readWrite", owner: "dbOwner" };
+export const MONGO_ROLES: Record<AccessLevel, string> = {
+  read: "read",
+  // Not offered for MongoDB (parseGrants refuses it); readWrite is the closest.
+  write: "readWrite",
+  readwrite: "readWrite",
+  owner: "dbOwner",
+};
 
 const SYSTEM_DATABASES = new Set(["admin", "local", "config"]);
 

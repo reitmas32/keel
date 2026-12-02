@@ -264,7 +264,7 @@ pub enum Command {
     /// Bases de datos: Postgres y MongoDB de Dokploy cuyos usuarios keel crea, rota y revoca.
     #[command(
         visible_alias = "database",
-        after_help = "Ejemplos:\n  keel db link https://dokploy…/services/postgres/<id> --name pagos\n  keel db admin pagos --from-dokploy\n  keel db create pagos webhooks_dev --access public:read --access hooks:owner -s dev --env POSTGRES_DSN\n  keel db create pagos reportes --access konectus.public:read   (muestra el DSN una vez)\n  keel db rotate pagos webhooks_dev -y\n  keel db create eventos hooks -a eventos:readwrite -a hooks:owner -s dev   (MongoDB: base:nivel, DSN en MONGO_URL)\n\nLas contraseñas las genera keel; solo se muestran una vez y nunca pasan por argv.\nCambiar algo exige ser admin de keel y KEEL_SECRETS_KEY en el servidor."
+        after_help = "Ejemplos:\n  keel db link https://dokploy…/services/postgres/<id> --name pagos\n  keel db admin pagos --from-dokploy\n  keel db create pagos webhooks_dev --access public:read --access hooks:owner -s dev --env POSTGRES_DSN\n  keel db create pagos reportes --access konectus.public:read   (muestra el DSN una vez)\n  keel db apply pagos roles.json -s dev --owner konectus-io   (los roles de un catálogo)\n  keel db rotate pagos webhooks_dev -y\n  keel db create eventos hooks -a eventos:readwrite -a hooks:owner -s dev   (MongoDB: base:nivel, DSN en MONGO_URL)\n\nLas contraseñas las genera keel; solo se muestran una vez y nunca pasan por argv.\nCambiar algo exige ser admin de keel y KEEL_SECRETS_KEY en el servidor."
     )]
     Db {
         #[command(subcommand)]
@@ -456,7 +456,7 @@ pub enum DbCommand {
         db: String,
         /// Nombre del rol (minúsculas, números y _); si se omite, se pregunta.
         role: Option<String>,
-        /// Acceso [base.]schema:nivel (read, readwrite u owner de un schema nuevo).
+        /// Acceso [base.]schema:nivel (read, write sin DELETE, readwrite u owner de un schema nuevo).
         /// En MongoDB es base:nivel (owner: rol dbOwner, la base puede ser nueva).
         /// Se puede repetir; sin él se pregunta.
         #[arg(short = 'a', long = "access", value_name = "[BASE.]SCHEMA:NIVEL", value_parser = crate::keel::db::parse_access)]
@@ -470,6 +470,37 @@ pub enum DbCommand {
         /// Variable del DSN (POSTGRES_DSN por defecto; MONGO_URL en MongoDB).
         #[arg(long = "env", value_name = "VARIABLE", requires = "scope")]
         env: Option<String>,
+        /// Si el rol ya existe en Postgres (creado a mano o por un script), keel lo
+        /// toma: le pone contraseña nueva y le suma estos accesos.
+        #[arg(long)]
+        adopt: bool,
+    },
+    /// Crea (o adopta) los roles de un catálogo roles.json, cada uno con el DSN en el
+    /// env de su servicio. Sin -y muestra el plan y pide confirmación.
+    #[command(
+        after_help = "El catálogo tiene un rol por servicio:\n  {\"roles\": [{\"role\": \"ai_api\", \"service\": \"ai-api\", \"env\": \"POSTGRES_DSN\",\n              \"schemas\": [\"core\"], \"owns\": [\"ai\"], \"reads\": {\"public\": [\"organizations\"]}}]}\n\n  schemas  SELECT, INSERT y UPDATE en todo el schema (nivel write: sin DELETE ni DDL)\n  owns     el rol pasa a ser dueño del schema y de lo que tiene (migra ahí)\n  reads    solo SELECT en esas tablas\n\nEl repo de cada servicio es <--owner>/<service>, salvo --map servicio=owner/repo.\nUn rol que keel ya gestiona se salta (usa keel db rotate); uno que existe en\nPostgres sin que keel lo gestione se adopta.\n\nEjemplo:\n  keel db apply konectus-dev roles.json -s dev --owner konectus-io --map email-connector=konectus-io/connector-email"
+    )]
+    Apply {
+        db: String,
+        /// Ruta del catálogo (roles.json).
+        file: std::path::PathBuf,
+        /// Alias del scope de cada servicio cuyo env recibe el DSN (dev, stg…).
+        #[arg(short = 's', long, value_name = "SCOPE")]
+        scope: String,
+        /// Owner de GitHub de los repos (konectus-io): el repo es <owner>/<service>.
+        #[arg(long, value_name = "OWNER")]
+        owner: String,
+        /// Repo de un servicio que no se llama como su repo: servicio=owner/repo.
+        #[arg(long = "map", value_name = "SERVICIO=REPO", value_parser = crate::keel::db::parse_map)]
+        map: Vec<(String, String)>,
+        /// Solo estos roles (se puede repetir).
+        #[arg(long = "role", value_name = "ROL")]
+        roles: Vec<String>,
+        /// Muestra el plan y sale, sin cambiar nada.
+        #[arg(long, conflicts_with = "yes")]
+        dry_run: bool,
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Nueva contraseña para un rol: va a su scope o se muestra una vez.
     Rotate {
@@ -720,6 +751,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                     scope,
                     repo,
                     env,
+                    adopt,
                 } => DbAction::Create(CreateArgs {
                     db,
                     role,
@@ -727,6 +759,26 @@ pub async fn run(cli: Cli) -> Result<()> {
                     scope,
                     repo,
                     env,
+                    adopt,
+                }),
+                DbCommand::Apply {
+                    db,
+                    file,
+                    scope,
+                    owner,
+                    map,
+                    roles,
+                    dry_run,
+                    yes,
+                } => DbAction::Apply(db::ApplyArgs {
+                    db,
+                    file,
+                    scope,
+                    owner,
+                    map,
+                    roles,
+                    dry_run,
+                    yes,
                 }),
                 DbCommand::Rotate { db, role, yes } => DbAction::Rotate { db, role, yes },
                 DbCommand::Revoke { db, role, yes } => DbAction::Revoke { db, role, yes },

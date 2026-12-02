@@ -54,20 +54,27 @@ export class PgAdminError extends Error {
   }
 }
 
-export const ACCESS_LEVELS = ["read", "readwrite", "owner"] as const;
+export const ACCESS_LEVELS = ["read", "write", "readwrite", "owner"] as const;
 export type AccessLevel = (typeof ACCESS_LEVELS)[number];
 
 export const ACCESS_LABELS: Record<AccessLevel, string> = {
   read: "Solo lectura",
+  write: "Lectura y escritura, sin borrar",
   readwrite: "Lectura y escritura",
-  owner: "Dueño de un schema nuevo",
+  owner: "Dueño del schema",
 };
 
-/** What a role can reach: one schema of one database, at one level. `owner` creates the schema. */
+/**
+ * What a role can reach: one schema of one database, at one level. `owner` creates the schema, or with `existing`
+ * takes over one that exists (the schema and what is in it become the role's). `tables` narrows the grant to those
+ * tables of the schema, without the ones created later.
+ */
 export interface DatabaseGrant {
   database: string;
   schema: string;
   level: AccessLevel;
+  tables?: string[];
+  existing?: boolean;
 }
 
 /** Role and new schema names keel accepts: lowercase, so they never need quoting by whoever uses them. */
@@ -246,6 +253,8 @@ async function joinRole(session: PgSession, role: string): Promise<void> {
 
 const TABLE_PRIVILEGES: Record<Exclude<AccessLevel, "owner">, { tables: string; sequences: string }> = {
   read: { tables: "SELECT", sequences: "SELECT" },
+  // What an app usually needs: it never deletes rows (a soft delete is an UPDATE) nor changes the schema.
+  write: { tables: "SELECT, INSERT, UPDATE", sequences: "USAGE, SELECT" },
   readwrite: { tables: "SELECT, INSERT, UPDATE, DELETE", sequences: "USAGE, SELECT, UPDATE" },
 };
 
@@ -262,18 +271,36 @@ async function applyGrants(session: PgSession, role: string, grants: DatabaseGra
         [grant.schema],
       );
       if (grant.level === "owner") {
-        if (rows.length > 0) {
+        if (rows.length === 0) {
+          await session.query(`CREATE SCHEMA ${s} AUTHORIZATION ${r}`);
+          continue;
+        }
+        if (!grant.existing) {
           throw new PgAdminError(
             `El schema ${grant.schema} ya existe en ${grant.database}; elige un nombre nuevo.`,
             409,
           );
         }
-        await session.query(`CREATE SCHEMA ${s} AUTHORIZATION ${r}`);
+        await takeOverSchema(session, role, grant.schema);
         continue;
       }
       if (rows.length === 0) throw new PgAdminError(`El schema ${grant.schema} no existe en ${grant.database}.`, 404);
       const owner = String(rows[0]?.owner);
       const { tables, sequences } = TABLE_PRIVILEGES[grant.level];
+      if (grant.tables?.length) {
+        await session.query(`GRANT USAGE ON SCHEMA ${s} TO ${r}`);
+        for (const table of grant.tables) {
+          const { rows: found } = await session.query(
+            "SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p', 'v', 'm')",
+            [grant.schema, table],
+          );
+          if (found.length === 0) {
+            throw new PgAdminError(`La tabla ${grant.schema}.${table} no existe en ${grant.database}.`, 404);
+          }
+          await session.query(`GRANT ${tables} ON ${s}.${quoteIdent(table)} TO ${r}`);
+        }
+        continue;
+      }
       await session.query(`GRANT USAGE ON SCHEMA ${s} TO ${r}`);
       await session.query(`GRANT ${tables} ON ALL TABLES IN SCHEMA ${s} TO ${r}`);
       await session.query(`GRANT ${sequences} ON ALL SEQUENCES IN SCHEMA ${s} TO ${r}`);
@@ -300,6 +327,35 @@ async function applyGrants(session: PgSession, role: string, grants: DatabaseGra
   return warnings;
 }
 
+/**
+ * Makes `role` the owner of an existing schema and of what is in it (tables, views, materialized views and the
+ * sequences not tied to a column, which follow their table), so it can run its own migrations there. The admin must be
+ * a superuser or a member of the current owners.
+ */
+async function takeOverSchema(session: PgSession, role: string, schema: string): Promise<void> {
+  const r = quoteIdent(role);
+  const s = quoteIdent(schema);
+  await session.query(`ALTER SCHEMA ${s} OWNER TO ${r}`);
+  const { rows } = await session.query(
+    `SELECT c.relname, c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm', 'S') AND pg_get_userbyid(c.relowner) <> $2
+        AND NOT (c.relkind = 'S' AND EXISTS (
+          SELECT 1 FROM pg_depend d WHERE d.objid = c.oid AND d.classid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')))
+      ORDER BY c.relkind DESC, c.relname`,
+    [schema, role],
+  );
+  const keyword: Record<string, string> = {
+    r: "TABLE",
+    p: "TABLE",
+    v: "VIEW",
+    m: "MATERIALIZED VIEW",
+    S: "SEQUENCE",
+  };
+  for (const row of rows) {
+    await session.query(`ALTER ${keyword[String(row.relkind)]} ${s}.${quoteIdent(String(row.relname))} OWNER TO ${r}`);
+  }
+}
+
 const byDatabase = (grants: DatabaseGrant[]) => {
   const groups = new Map<string, DatabaseGrant[]>();
   for (const g of grants) groups.set(g.database, [...(groups.get(g.database) ?? []), g]);
@@ -309,24 +365,35 @@ const byDatabase = (grants: DatabaseGrant[]) => {
 /**
  * Creates a login role with `password` and applies `grants` (CONNECT on each database, then the schema privileges, in
  * one transaction per database). On any failure it undoes what it did (drops the role and what it owns) and throws.
+ *
+ * With `adopt`, a role that already exists (made by hand or by a script) is taken instead of refused: keel sets its
+ * password and adds the grants. What it was granted before stays; on a failure it is left as it was, not dropped.
  */
 export async function createRole(
   connector: PgConnector,
   admin: PgConnection,
-  input: { role: string; password: string; grants: DatabaseGrant[] },
-): Promise<{ warnings: string[] }> {
+  input: { role: string; password: string; grants: DatabaseGrant[]; adopt?: boolean },
+): Promise<{ warnings: string[]; adopted: boolean }> {
   const role = validateRoleName(input.role, admin.user);
   if (input.grants.length === 0) throw new PgAdminError("Elige al menos una base y schema para la credencial.");
   const groups = byDatabase(input.grants);
 
-  await withSession(connector, admin, async (session) => {
-    if (await roleExists(session, role)) throw new PgAdminError(`El rol ${role} ya existe en este Postgres.`, 409);
-    await session.query(
-      `CREATE ROLE ${quoteIdent(role)} LOGIN PASSWORD ${quoteLiteral(scramVerifier(input.password))}`,
-    );
+  const adopted = await withSession(connector, admin, async (session) => {
+    const verifier = quoteLiteral(scramVerifier(input.password));
+    if (await roleExists(session, role)) {
+      if (!input.adopt) throw new PgAdminError(`El rol ${role} ya existe en este Postgres.`, 409);
+      const { rows } = await session.query("SELECT rolsuper FROM pg_roles WHERE rolname = $1", [role]);
+      if (rows[0]?.rolsuper === true) throw new PgAdminError(`${role} es superusuario: keel no lo adopta.`, 400);
+      await session.query(`ALTER ROLE ${quoteIdent(role)} WITH LOGIN PASSWORD ${verifier}`);
+      return true;
+    }
+    await session.query(`CREATE ROLE ${quoteIdent(role)} LOGIN PASSWORD ${verifier}`);
+    return false;
   });
 
-  const warnings: string[] = [];
+  const warnings: string[] = adopted
+    ? [`${role} ya existía: keel le puso contraseña nueva y sumó estos accesos; los que tenía antes se conservan.`]
+    : [];
   try {
     await withSession(connector, admin, async (session) => {
       await joinRole(session, role);
@@ -340,10 +407,10 @@ export async function createRole(
       );
     }
   } catch (error) {
-    await dropRole(connector, admin, role, [...groups.keys()]).catch(() => {});
+    if (!adopted) await dropRole(connector, admin, role, [...groups.keys()]).catch(() => {});
     throw error;
   }
-  return { warnings };
+  return { warnings, adopted };
 }
 
 /** Changes a role's password (as a SCRAM verifier). */

@@ -236,8 +236,16 @@ export default async function DatabasePage({
                         <td>
                           <span className="grant-list">
                             {role.grants.map((g) => (
-                              <span key={`${g.database}.${g.schema}`} className={`grant grant-${g.level}`}>
-                                {g.schema || g.database} · {ACCESS_LABELS[g.level]}
+                              <span
+                                key={`${g.database}.${g.schema}`}
+                                className={`grant grant-${g.level}`}
+                                title={g.tables?.length ? `Solo ${g.tables.join(", ")}` : undefined}
+                              >
+                                {g.schema || g.database}
+                                {g.tables?.length
+                                  ? ` (${g.tables.length === 1 ? "1 tabla" : `${g.tables.length} tablas`})`
+                                  : ""}{" "}
+                                · {ACCESS_LABELS[g.level]}
                               </span>
                             ))}
                           </span>

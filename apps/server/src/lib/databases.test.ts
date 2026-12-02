@@ -270,6 +270,24 @@ describe("database projects", () => {
     expect(text).not.toContain("dokploy-test-password");
   });
 
+  it("refuses grant options that don't fit their level, before touching Postgres", async () => {
+    const t = await setup();
+    const now = t.clock.now();
+    const database = await linkDatabaseAs(t.deps, t.admin, { dokploy: DOKPLOY_URL }, now);
+    await setDatabaseAdminAs(t.deps, t.admin, database.id, { source: "dokploy" }, now);
+    const db = server.admin.database;
+    const create = (
+      grants: { database: string; schema: string; level: string; tables?: string[]; existing?: boolean }[],
+    ) => statusOf(() => createDatabaseRoleAs(t.deps, t.admin, database.id, { roleName: `bad_${suffix}`, grants }, now));
+    expect(await create([{ database: db, schema: SCHEMA, level: "read", existing: true }])).toBe(400);
+    expect(await create([{ database: db, schema: SCHEMA, level: "owner", existing: true, tables: ["payments"] }])).toBe(
+      400,
+    );
+    expect(await create([{ database: db, schema: SCHEMA, level: "read", tables: ["drop table x"] }])).toBe(400);
+    expect(await create([{ database: db, schema: SCHEMA, level: "superuser" }])).toBe(400);
+    expect(await server.query("SELECT 1 FROM pg_roles WHERE rolname = $1", [`bad_${suffix}`])).toEqual([]);
+  });
+
   it("shows the password once when there is no scope, or when writing to it fails", async () => {
     const t = await setup();
     const now = t.clock.now();

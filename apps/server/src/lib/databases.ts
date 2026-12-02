@@ -163,8 +163,8 @@ interface EngineOps {
   browse(c: PgConnection): Promise<{ database: string; schemas: string[]; error?: string }[]>;
   create(
     c: PgConnection,
-    input: { role: string; password: string; grants: DatabaseGrant[] },
-  ): Promise<{ warnings: string[] }>;
+    input: { role: string; password: string; grants: DatabaseGrant[]; adopt?: boolean },
+  ): Promise<{ warnings: string[]; adopted?: boolean }>;
   setPassword(c: PgConnection, role: string, password: string): Promise<void>;
   drop(c: PgConnection, role: string, databases: string[]): Promise<{ existed: boolean }>;
   dsn(c: { user: string; password: string; host: string; port: number; database: string }): string;
@@ -365,7 +365,9 @@ export async function browseDatabaseAs(deps: DatabaseDeps, p: Principal, databas
 
 export interface NewRoleInput {
   roleName: string;
-  grants: { database: string; schema: string; level: string }[];
+  grants: { database: string; schema: string; level: string; tables?: string[]; existing?: boolean }[];
+  /** Postgres: take the role if it already exists (new password, these grants added) instead of refusing. */
+  adopt?: boolean;
   /** Writes the DSN to this scope's env instead of showing the password. */
   scopeId?: string | null;
   envVariable?: string | null;
@@ -390,8 +392,11 @@ function parseGrants(raw: NewRoleInput["grants"], engine: DatabaseEngine): Datab
   for (const g of raw) {
     const level = g.level as AccessLevel;
     if (!ACCESS_LEVELS.includes(level)) throw new ApiError(400, `Nivel de acceso inválido: ${g.level}.`);
+    const tables = [...new Set((g.tables ?? []).map((t) => t.trim()).filter(Boolean))];
     if (engine === "mongo") {
       if (g.schema.trim()) throw new ApiError(400, "En MongoDB un acceso es una base, sin schema.");
+      if (level === "write") throw new ApiError(400, "En MongoDB los niveles son read, readwrite u owner.");
+      if (tables.length || g.existing) throw new ApiError(400, "En MongoDB un acceso es una base entera.");
       const database = validateMongoDatabase(g.database);
       if (seen.has(database)) throw new ApiError(400, `${database} aparece dos veces.`);
       seen.add(database);
@@ -399,12 +404,23 @@ function parseGrants(raw: NewRoleInput["grants"], engine: DatabaseEngine): Datab
       continue;
     }
     const database = g.database.trim();
-    const schema = level === "owner" ? validateNewSchemaName(g.schema) : g.schema.trim();
+    const existing = level === "owner" && g.existing === true;
+    if (g.existing && level !== "owner") throw new ApiError(400, "existing va solo con el nivel owner.");
+    const schema = level === "owner" && !existing ? validateNewSchemaName(g.schema) : g.schema.trim();
     if (!database || !schema) throw new ApiError(400, "Cada acceso necesita una base y un schema.");
+    if (tables.length && level === "owner") throw new ApiError(400, "El dueño de un schema lo es entero, sin tablas.");
+    const badTable = tables.find((t) => !/^[A-Za-z_][A-Za-z0-9_$]{0,62}$/.test(t));
+    if (badTable) throw new ApiError(400, `Nombre de tabla inválido: ${badTable}.`);
     const key = `${database}\u0000${schema}`;
     if (seen.has(key)) throw new ApiError(400, `${database}.${schema} aparece dos veces.`);
     seen.add(key);
-    grants.push({ database, schema, level });
+    grants.push({
+      database,
+      schema,
+      level,
+      ...(tables.length > 0 && { tables }),
+      ...(existing && { existing: true }),
+    });
   }
   if (grants.length === 0) throw new ApiError(400, "Elige al menos un acceso para la credencial.");
   return grants;
@@ -471,9 +487,11 @@ export async function createDatabaseRoleAs(
   }
 
   const admin = await guarded(() => adminConnection(deps.store, keyring, database));
+  if (input.adopt && database.engine === "mongo")
+    throw new ApiError(400, "Adoptar un usuario existente es solo para Postgres.");
   const password = generatePassword();
-  const { warnings } = await guarded(() =>
-    engineOps(deps, database.engine).create(admin, { role: roleName, password, grants }),
+  const { warnings, adopted = false } = await guarded(() =>
+    engineOps(deps, database.engine).create(admin, { role: roleName, password, grants, adopt: input.adopt }),
   );
   const id = randomUUID();
   const role = await deps.store.createDatabaseRole(
@@ -496,7 +514,12 @@ export async function createDatabaseRoleAs(
     actorOf(p),
     "database.role.create",
     database,
-    { role: roleName, grants, ...(target && { envVariable: variable, envWritten: Boolean(env.written) }) },
+    {
+      role: roleName,
+      grants,
+      ...(adopted && { adopted }),
+      ...(target && { envVariable: variable, envWritten: Boolean(env.written) }),
+    },
     now,
     target ? { repo: target.repo, scope: target.scope.alias } : {},
   );
