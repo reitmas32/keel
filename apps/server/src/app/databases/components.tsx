@@ -1,9 +1,9 @@
 "use client";
 
-import { type ReactNode, useActionState, useEffect, useRef, useState } from "react";
+import { type ReactNode, useActionState, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { IconPlus, IconRefresh, IconTrash } from "../icons";
-import { ConfirmButton, TokenNotice } from "../ui-client";
+import { IconPencil, IconPlus, IconRefresh, IconTrash } from "../icons";
+import { ConfirmButton, TokenNotice, useBackdropClose } from "../ui-client";
 import {
   createRoleAction,
   type DatabaseFormState,
@@ -12,6 +12,7 @@ import {
   rotateRoleAction,
   setAdminAction,
   updateDatabaseAction,
+  updateRoleAccessAction,
 } from "./actions";
 
 type Level = "read" | "write" | "readwrite" | "owner";
@@ -33,20 +34,20 @@ const MONGO_LEVELS: { value: Level; label: string; hint: string }[] = [
 ];
 
 const LEVELS: { value: Level; label: string; hint: string }[] = [
-  { value: "read", label: "Solo lectura", hint: "SELECT en sus tablas, también las que se creen después." },
+  { value: "read", label: "Lectura", hint: "SELECT en sus tablas, también las que se creen después." },
   {
     value: "write",
-    label: "Sin borrar",
+    label: "Escritura",
     hint: "SELECT, INSERT y UPDATE: lo que suele necesitar una app. Ni DELETE ni cambios al schema.",
   },
   {
     value: "readwrite",
-    label: "Lectura y escritura",
+    label: "Escritura y borrado",
     hint: "SELECT, INSERT, UPDATE y DELETE; no crea ni altera tablas.",
   },
   {
     value: "owner",
-    label: "Dueño de un schema nuevo",
+    label: "Dueño",
     hint: "keel crea el schema con CREATE SCHEMA … AUTHORIZATION: el rol corre sus migraciones ahí.",
   },
 ];
@@ -305,6 +306,181 @@ interface GrantRow {
   database: string;
   schema: string;
   level: Level;
+  /** Only these tables (a grant made by a catalog); kept as it is when editing. */
+  tables?: string[];
+  /** An owner of a schema that existed before (taken over, or this role's already). */
+  existing?: boolean;
+  /** A row of the role as it is now: an owner's schema name can't change. */
+  current?: boolean;
+}
+
+type Grant = { database: string; schema: string; level: Level; tables?: string[]; existing?: boolean };
+
+/** The grants the rows stand for. In MongoDB a row is a database (an owner's may be new, by default named after the role). */
+function grantsOfRows(rows: GrantRow[], mongo: boolean, roleName: string): Grant[] {
+  return rows.map(({ database, schema, level, tables, existing }) =>
+    mongo
+      ? { database: level === "owner" ? schema || roleName : database, schema: "", level }
+      : {
+          database,
+          // An owner row without a name gets the role's name, the usual convention.
+          schema: level === "owner" ? schema || roleName : schema,
+          level,
+          ...(tables?.length && level !== "owner" ? { tables } : {}),
+          ...(existing && level === "owner" ? { existing: true } : {}),
+        },
+  );
+}
+
+/** One card per access: its level, the database and the schema (or, in MongoDB, the database alone). */
+function AccessEditor({
+  engine,
+  objects,
+  rows,
+  setRows,
+  roleName,
+  nextKey,
+  defaultDatabase,
+}: {
+  engine: Engine;
+  objects: { database: string; schemas: string[] }[];
+  rows: GrantRow[];
+  setRows: (update: (rows: GrantRow[]) => GrantRow[]) => void;
+  roleName: string;
+  nextKey: { current: number };
+  defaultDatabase: string;
+}) {
+  const mongo = engine === "mongo";
+  const levels = mongo ? MONGO_LEVELS : LEVELS;
+  const firstDb = defaultDatabase;
+  const update = (key: number, change: Partial<GrantRow>) =>
+    setRows((current) => current.map((r) => (r.key === key ? { ...r, ...change } : r)));
+  const schemasOf = (database: string) => objects.find((o) => o.database === database)?.schemas ?? [];
+  return (
+    <div className="cred-step-body grant-rows">
+      {rows.map((row) => {
+        const level = levels.find((l) => l.value === row.level);
+        // MongoDB: an owner row names a (new) database instead of picking one.
+        const pickDatabase = !(mongo && row.level === "owner");
+        // A row the role already has: its database and schema stay; only the level changes.
+        const fixed = Boolean(row.current);
+        const hint =
+          fixed && row.level === "owner" && !mongo
+            ? "El schema y lo que tiene son del rol. Quitarlo o bajarle el nivel los pasa al admin; nada se borra."
+            : level?.hint;
+        return (
+          <div key={row.key} className="grant-row">
+            <div className="grant-row-top">
+              <div className="segmented" role="radiogroup" aria-label="Nivel de acceso">
+                {levels.map((l) => (
+                  <label key={l.value}>
+                    <input
+                      type="radio"
+                      name={`grant-level-${row.key}`}
+                      value={l.value}
+                      checked={row.level === l.value}
+                      onChange={() =>
+                        update(
+                          row.key,
+                          fixed
+                            ? { level: l.value, existing: l.value === "owner", tables: undefined }
+                            : { level: l.value, schema: "" },
+                        )
+                      }
+                    />
+                    {l.label}
+                  </label>
+                ))}
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                aria-label="Quitar acceso"
+                title="Quitar acceso"
+                disabled={rows.length === 1}
+                onClick={() => setRows((current) => current.filter((r) => r.key !== row.key))}
+              >
+                <IconTrash />
+              </button>
+            </div>
+            <div className="grant-row-fields">
+              {pickDatabase && (
+                <div className="field">
+                  <label className="label" htmlFor={`grant-db-${row.key}`}>
+                    Base
+                  </label>
+                  <select
+                    id={`grant-db-${row.key}`}
+                    className="input"
+                    disabled={fixed}
+                    value={row.database}
+                    onChange={(e) => update(row.key, { database: e.target.value, schema: "" })}
+                  >
+                    {objects.map((o) => (
+                      <option key={o.database} value={o.database}>
+                        {o.database}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {(!mongo || row.level === "owner") && (
+                <div className="field">
+                  <label className="label" htmlFor={`grant-schema-${row.key}`}>
+                    {mongo ? "Base (nueva o existente)" : row.level === "owner" && !fixed ? "Schema nuevo" : "Schema"}
+                  </label>
+                  {fixed ? (
+                    <input id={`grant-schema-${row.key}`} className="input" value={row.schema} disabled />
+                  ) : row.level === "owner" ? (
+                    <input
+                      id={`grant-schema-${row.key}`}
+                      className="input"
+                      pattern={mongo ? undefined : "[a-z_][a-z0-9_]*"}
+                      value={row.schema}
+                      onChange={(e) => update(row.key, { schema: e.target.value })}
+                      placeholder={roleName || "webhooks"}
+                    />
+                  ) : (
+                    <select
+                      id={`grant-schema-${row.key}`}
+                      className="input"
+                      required
+                      value={row.schema}
+                      onChange={(e) => update(row.key, { schema: e.target.value })}
+                    >
+                      <option value="">Elige…</option>
+                      {schemasOf(row.database).map((s) => (
+                        <option key={s} value={s}>
+                          {s}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              )}
+            </div>
+            {row.tables?.length ? (
+              <p className="field-hint">
+                Solo las tablas {row.tables.join(", ")} (las de otras tablas del schema no). Para cambiarlas usa el
+                catálogo de roles o <code>keel db apply</code>.
+              </p>
+            ) : null}
+            {!row.tables?.length && <p className="field-hint">{hint}</p>}
+          </div>
+        );
+      })}
+      <button
+        type="button"
+        className="grant-add"
+        onClick={() =>
+          setRows((current) => [...current, { key: nextKey.current++, database: firstDb, schema: "", level: "read" }])
+        }
+      >
+        <IconPlus />
+        {mongo ? "Otra base" : "Otro schema"}
+      </button>
+    </div>
+  );
 }
 
 export interface ScopeOption {
@@ -316,25 +492,31 @@ export interface ScopeOption {
  * The new credential: a role name, what it reaches (databases and schemas listed live with the admin credentials, one
  * row each) and where its DSN goes. keel generates the password.
  */
-export function NewRoleForm({
+export function NewRoleDialog({
   databaseId,
   engine,
   objects,
   scopes,
   defaultDatabase,
+  browseError,
 }: {
   databaseId: string;
   engine: Engine;
   objects: { database: string; schemas: string[] }[];
   scopes: ScopeOption[];
   defaultDatabase: string;
+  /** Why the databases and schemas couldn't be read: the form can't be filled. */
+  browseError?: string;
 }) {
   const [state, action, pending] = useActionState<DatabaseFormState, FormData>(
     createRoleAction.bind(null, databaseId),
     {},
   );
+  const dialog = useRef<HTMLDialogElement>(null);
+  useBackdropClose(dialog);
+  const uid = useId();
+  const slot = useResultSlot();
   const mongo = engine === "mongo";
-  const levels = mongo ? MONGO_LEVELS : LEVELS;
   const variable = mongo ? "MONGO_URL" : "POSTGRES_DSN";
   const firstDb = objects.find((o) => o.database === defaultDatabase)?.database ?? objects[0]?.database ?? "";
   const nextKey = useRef(1);
@@ -347,26 +529,14 @@ export function NewRoleForm({
 
   useEffect(() => {
     if (!state.ok) return;
+    dialog.current?.close();
     form.current?.reset();
     setRoleName("");
     setEnvVariable("");
     setRows([{ key: 0, database: firstDb, schema: "", level: "owner" }]);
   }, [state, firstDb]);
 
-  const update = (key: number, change: Partial<GrantRow>) =>
-    setRows((current) => current.map((r) => (r.key === key ? { ...r, ...change } : r)));
-  const schemasOf = (database: string) => objects.find((o) => o.database === database)?.schemas ?? [];
-  // In MongoDB a row is a database (an owner's may be new, by default named after the role) and there is no schema.
-  const grants = rows.map(({ database, schema, level }) =>
-    mongo
-      ? { database: level === "owner" ? schema || roleName : database, schema: "", level }
-      : {
-          database,
-          // An owner row without a name gets the role's name, the usual convention.
-          schema: level === "owner" ? schema || roleName : schema,
-          level,
-        },
-  );
+  const grants = grantsOfRows(rows, mongo, roleName);
 
   const scopeLabel = scopes.find((s) => s.id === scopeId)?.label;
   const levelWord = {
@@ -381,259 +551,332 @@ export function NewRoleForm({
 
   return (
     <>
-      <form ref={form} action={action} className="form-panel cred-form">
-        <section className="cred-step">
-          <div className="cred-step-head">
-            <span className="cred-step-num">1</span>
-            <div>
-              <h4 className="cred-step-title">Rol</h4>
-              <p className="hint">Minúsculas, números y _. keel genera la contraseña.</p>
-            </div>
+      <button type="button" className="btn" onClick={() => dialog.current?.showModal()}>
+        <IconPlus />
+        Nueva credencial
+      </button>
+      {state.ok && slot && createPortal(<SecretResult state={state} />, slot)}
+      <dialog ref={dialog} className="dialog modal-lg" aria-labelledby={`${uid}-title`}>
+        <div className="drawer-head">
+          <div>
+            <h2 className="dialog-title" id={`${uid}-title`}>
+              Nueva credencial
+            </h2>
+            <p className="hint">
+              {mongo
+                ? "Un usuario de MongoDB con su contraseña generada por keel y un rol en cada base que elijas."
+                : "Un rol de Postgres con su contraseña generada por keel y acceso a los schemas que elijas."}
+            </p>
           </div>
-          <div className="cred-step-body">
-            <input
-              id="role-name"
-              aria-label="Nombre del rol"
-              className="input cred-role-input"
-              name="roleName"
-              required
-              pattern="[a-z_][a-z0-9_]*"
-              maxLength={63}
-              value={roleName}
-              onChange={(e) => setRoleName(e.target.value)}
-              placeholder="webhooks_dev"
-            />
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm drawer-close"
+            aria-label="Cerrar"
+            onClick={() => dialog.current?.close()}
+          >
+            ✕
+          </button>
+        </div>
+        {browseError ? (
+          <div className="drawer-body">
+            <p className="error" role="alert">
+              {browseError}
+            </p>
           </div>
-        </section>
-
-        <section className="cred-step">
-          <div className="cred-step-head">
-            <span className="cred-step-num">2</span>
-            <div>
-              <h4 className="cred-step-title">Acceso</h4>
-              <p className="hint">
-                {mongo ? "Una fila por base que el rol puede usar." : "Una fila por schema que el rol puede usar."}
-              </p>
-            </div>
-          </div>
-          <div className="cred-step-body grant-rows">
-            {rows.map((row) => {
-              const level = levels.find((l) => l.value === row.level);
-              // MongoDB: an owner row names a (new) database instead of picking one.
-              const pickDatabase = !(mongo && row.level === "owner");
-              return (
-                <div key={row.key} className="grant-row">
-                  <div className="grant-row-top">
-                    <div className="segmented" role="radiogroup" aria-label="Nivel de acceso">
-                      {levels.map((l) => (
-                        <label key={l.value}>
-                          <input
-                            type="radio"
-                            name={`grant-level-${row.key}`}
-                            value={l.value}
-                            checked={row.level === l.value}
-                            onChange={() => update(row.key, { level: l.value, schema: "" })}
-                          />
-                          {l.label}
-                        </label>
-                      ))}
-                    </div>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      aria-label="Quitar acceso"
-                      title="Quitar acceso"
-                      disabled={rows.length === 1}
-                      onClick={() => setRows((current) => current.filter((r) => r.key !== row.key))}
-                    >
-                      <IconTrash />
-                    </button>
+        ) : (
+          <form ref={form} action={action} className="drawer-form">
+            <div className="drawer-body cred-form">
+              <section className="cred-step">
+                <div className="cred-step-head">
+                  <span className="cred-step-num">1</span>
+                  <div>
+                    <h4 className="cred-step-title">Rol</h4>
+                    <p className="hint">Minúsculas, números y _. keel genera la contraseña.</p>
                   </div>
-                  <div className="grant-row-fields">
-                    {pickDatabase && (
-                      <div className="field">
-                        <label className="label" htmlFor={`grant-db-${row.key}`}>
-                          Base
-                        </label>
-                        <select
-                          id={`grant-db-${row.key}`}
-                          className="input"
-                          value={row.database}
-                          onChange={(e) => update(row.key, { database: e.target.value, schema: "" })}
-                        >
-                          {objects.map((o) => (
-                            <option key={o.database} value={o.database}>
-                              {o.database}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    )}
-                    {(!mongo || row.level === "owner") && (
-                      <div className="field">
-                        <label className="label" htmlFor={`grant-schema-${row.key}`}>
-                          {mongo ? "Base (nueva o existente)" : row.level === "owner" ? "Schema nuevo" : "Schema"}
-                        </label>
-                        {row.level === "owner" ? (
-                          <input
-                            id={`grant-schema-${row.key}`}
-                            className="input"
-                            pattern={mongo ? undefined : "[a-z_][a-z0-9_]*"}
-                            value={row.schema}
-                            onChange={(e) => update(row.key, { schema: e.target.value })}
-                            placeholder={roleName || "webhooks"}
-                          />
-                        ) : (
+                </div>
+                <div className="cred-step-body">
+                  <input
+                    id="role-name"
+                    aria-label="Nombre del rol"
+                    className="input cred-role-input"
+                    name="roleName"
+                    required
+                    pattern="[a-z_][a-z0-9_]*"
+                    maxLength={63}
+                    value={roleName}
+                    onChange={(e) => setRoleName(e.target.value)}
+                    placeholder="webhooks_dev"
+                  />
+                </div>
+              </section>
+
+              <section className="cred-step">
+                <div className="cred-step-head">
+                  <span className="cred-step-num">2</span>
+                  <div>
+                    <h4 className="cred-step-title">Acceso</h4>
+                    <p className="hint">
+                      {mongo
+                        ? "Una fila por base que el rol puede usar."
+                        : "Una fila por schema que el rol puede usar."}
+                    </p>
+                  </div>
+                </div>
+                <AccessEditor
+                  engine={engine}
+                  objects={objects}
+                  rows={rows}
+                  setRows={setRows}
+                  roleName={roleName}
+                  nextKey={nextKey}
+                  defaultDatabase={firstDb}
+                />
+              </section>
+              <input type="hidden" name="grants" value={JSON.stringify(grants)} />
+
+              <section className="cred-step">
+                <div className="cred-step-head">
+                  <span className="cred-step-num">3</span>
+                  <div>
+                    <h4 className="cred-step-title">{mongo ? "URL de conexión" : "DSN"}</h4>
+                    <p className="hint">Dónde deja keel la cadena de conexión con la contraseña.</p>
+                  </div>
+                </div>
+                <div className="cred-step-body">
+                  <div className="choice-cards" role="radiogroup" aria-label="Qué hacer con el DSN">
+                    <label className="choice-card">
+                      <input
+                        type="radio"
+                        name="target"
+                        value="scope"
+                        checked={target === "scope"}
+                        disabled={scopes.length === 0}
+                        onChange={() => setTarget("scope")}
+                      />
+                      <span className="choice-card-title">En el env de un scope</span>
+                      <span className="choice-card-text">
+                        {scopes.length === 0
+                          ? "No hay scopes donde escribirlo."
+                          : "keel lo escribe en Dokploy sin mostrarlo. Nadie lo ve."}
+                      </span>
+                    </label>
+                    <label className="choice-card">
+                      <input
+                        type="radio"
+                        name="target"
+                        value="show"
+                        checked={target === "show"}
+                        onChange={() => setTarget("show")}
+                      />
+                      <span className="choice-card-title">Mostrarlo una vez</span>
+                      <span className="choice-card-text">Lo copias tú; keel no lo vuelve a mostrar.</span>
+                    </label>
+                  </div>
+                  {target === "scope" && (
+                    <>
+                      <div className="form-grid">
+                        <div className="field span-7">
+                          <label className="label" htmlFor="role-scope">
+                            Scope
+                          </label>
                           <select
-                            id={`grant-schema-${row.key}`}
+                            id="role-scope"
                             className="input"
+                            name="scopeId"
                             required
-                            value={row.schema}
-                            onChange={(e) => update(row.key, { schema: e.target.value })}
+                            value={scopeId}
+                            onChange={(e) => setScopeId(e.target.value)}
                           >
-                            <option value="">Elige…</option>
-                            {schemasOf(row.database).map((s) => (
-                              <option key={s} value={s}>
-                                {s}
+                            {scopes.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {s.label}
                               </option>
                             ))}
                           </select>
-                        )}
+                        </div>
+                        <div className="field span-5">
+                          <label className="label" htmlFor="role-variable">
+                            Variable
+                          </label>
+                          <input
+                            id="role-variable"
+                            className="input"
+                            name="envVariable"
+                            pattern="[A-Za-z_][A-Za-z0-9_]*"
+                            placeholder={variable}
+                            value={envVariable}
+                            onChange={(e) => setEnvVariable(e.target.value)}
+                          />
+                        </div>
                       </div>
-                    )}
-                  </div>
-                  <p className="field-hint">{level?.hint}</p>
+                      <p className="field-hint">
+                        En un Compose, la variable debe llegar al contenedor (<code>env_file</code> o{" "}
+                        <code>${`{${envVariable || variable}}`}</code>). Redespliega el servicio para que la tome.
+                      </p>
+                    </>
+                  )}
                 </div>
-              );
-            })}
-            <button
-              type="button"
-              className="grant-add"
-              onClick={() =>
-                setRows((current) => [
-                  ...current,
-                  { key: nextKey.current++, database: firstDb, schema: "", level: "read" },
-                ])
-              }
-            >
-              <IconPlus />
-              {mongo ? "Otra base" : "Otro schema"}
-            </button>
-          </div>
-        </section>
-        <input type="hidden" name="grants" value={JSON.stringify(grants)} />
+              </section>
 
-        <section className="cred-step">
-          <div className="cred-step-head">
-            <span className="cred-step-num">3</span>
-            <div>
-              <h4 className="cred-step-title">{mongo ? "URL de conexión" : "DSN"}</h4>
-              <p className="hint">Dónde deja keel la cadena de conexión con la contraseña.</p>
+              <FormError error={state.error} />
             </div>
-          </div>
-          <div className="cred-step-body">
-            <div className="choice-cards" role="radiogroup" aria-label="Qué hacer con el DSN">
-              <label className="choice-card">
-                <input
-                  type="radio"
-                  name="target"
-                  value="scope"
-                  checked={target === "scope"}
-                  disabled={scopes.length === 0}
-                  onChange={() => setTarget("scope")}
-                />
-                <span className="choice-card-title">En el env de un scope</span>
-                <span className="choice-card-text">
-                  {scopes.length === 0
-                    ? "No hay scopes donde escribirlo."
-                    : "keel lo escribe en Dokploy sin mostrarlo. Nadie lo ve."}
-                </span>
-              </label>
-              <label className="choice-card">
-                <input
-                  type="radio"
-                  name="target"
-                  value="show"
-                  checked={target === "show"}
-                  onChange={() => setTarget("show")}
-                />
-                <span className="choice-card-title">Mostrarlo una vez</span>
-                <span className="choice-card-text">Lo copias tú; keel no lo vuelve a mostrar.</span>
-              </label>
-            </div>
-            {target === "scope" && (
-              <>
-                <div className="form-grid">
-                  <div className="field span-7">
-                    <label className="label" htmlFor="role-scope">
-                      Scope
-                    </label>
-                    <select
-                      id="role-scope"
-                      className="input"
-                      name="scopeId"
-                      required
-                      value={scopeId}
-                      onChange={(e) => setScopeId(e.target.value)}
-                    >
-                      {scopes.map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="field span-5">
-                    <label className="label" htmlFor="role-variable">
-                      Variable
-                    </label>
-                    <input
-                      id="role-variable"
-                      className="input"
-                      name="envVariable"
-                      pattern="[A-Za-z_][A-Za-z0-9_]*"
-                      placeholder={variable}
-                      value={envVariable}
-                      onChange={(e) => setEnvVariable(e.target.value)}
-                    />
-                  </div>
-                </div>
-                <p className="field-hint">
-                  En un Compose, la variable debe llegar al contenedor (<code>env_file</code> o{" "}
-                  <code>${`{${envVariable || variable}}`}</code>). Redespliega el servicio para que la tome.
-                </p>
-              </>
-            )}
-          </div>
-        </section>
-
-        <div className="cred-footer">
-          <p className="cred-summary">
-            {roleName && summary.length > 0 ? (
-              <>
-                Se crea <code>{roleName}</code> con {summary.join(", ")}
-                {target === "scope" && scopeLabel ? (
+            <div className="drawer-foot cred-footer">
+              <p className="cred-summary">
+                {roleName && summary.length > 0 ? (
                   <>
-                    {" "}
-                    · {envVariable || variable} en {scopeLabel}
+                    Se crea <code>{roleName}</code> con {summary.join(", ")}
+                    {target === "scope" && scopeLabel ? (
+                      <>
+                        {" "}
+                        · {envVariable || variable} en {scopeLabel}
+                      </>
+                    ) : (
+                      " · el DSN se muestra una vez"
+                    )}
+                    .
                   </>
                 ) : (
-                  " · el DSN se muestra una vez"
+                  <span className="muted">Pon un nombre y elige a qué tiene acceso.</span>
                 )}
-                .
-              </>
-            ) : (
-              <span className="muted">Pon un nombre y elige a qué tiene acceso.</span>
+              </p>
+              <button type="submit" className="btn" disabled={pending || objects.length === 0}>
+                <IconPlus />
+                {pending ? "Creando…" : "Crear credencial"}
+              </button>
+            </div>
+          </form>
+        )}
+      </dialog>
+    </>
+  );
+}
+
+/** Where a credential's result (a DSN shown once, or where keel wrote it) goes: under the table, not in a dialog. */
+function useResultSlot() {
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
+  useEffect(() => setSlot(document.getElementById(ROLE_RESULT_SLOT)), []);
+  return slot;
+}
+
+/** Changes what a managed role reaches: its rows as they are now, to change, remove or add to. */
+function EditAccessDialog({
+  databaseId,
+  roleId,
+  roleName,
+  engine,
+  objects,
+  grants,
+  defaultDatabase,
+}: {
+  databaseId: string;
+  roleId: string;
+  roleName: string;
+  engine: Engine;
+  objects: { database: string; schemas: string[] }[];
+  grants: Grant[];
+  defaultDatabase: string;
+}) {
+  const [state, action, pending] = useActionState<DatabaseFormState, FormData>(
+    updateRoleAccessAction.bind(null, databaseId, roleId),
+    {},
+  );
+  const dialog = useRef<HTMLDialogElement>(null);
+  useBackdropClose(dialog);
+  const uid = useId();
+  const slot = useResultSlot();
+  const mongo = engine === "mongo";
+  const initial = () =>
+    grants.map((g, i) => ({
+      key: i,
+      database: g.database,
+      schema: mongo ? g.database : g.schema,
+      level: g.level,
+      tables: g.tables,
+      existing: g.level === "owner" ? true : undefined,
+      current: true,
+    }));
+  const nextKey = useRef(grants.length);
+  const [rows, setRows] = useState<GrantRow[]>(initial);
+  // In MongoDB a current row is a database: its name goes in `schema` for an owner row, else it is picked.
+  const next = grantsOfRows(rows, mongo, roleName);
+  const changed = JSON.stringify(next) !== JSON.stringify(grantsOfRows(initial(), mongo, roleName));
+
+  useEffect(() => {
+    if (state.ok) dialog.current?.close();
+  }, [state]);
+
+  return (
+    <>
+      <button
+        type="button"
+        className="btn btn-outline btn-sm"
+        onClick={() => {
+          setRows(initial());
+          dialog.current?.showModal();
+        }}
+      >
+        <IconPencil />
+        Accesos
+      </button>
+      {state.ok &&
+        slot &&
+        createPortal(
+          <div className="alert" role="status">
+            <strong className="alert-title">{state.notice}</strong>
+            {state.warnings && state.warnings.length > 0 && (
+              <ul className="plain-list hint">
+                {state.warnings.map((w) => (
+                  <li key={w}>⚠ {w}</li>
+                ))}
+              </ul>
             )}
-          </p>
-          <button type="submit" className="btn" disabled={pending || objects.length === 0}>
-            <IconPlus />
-            {pending ? "Creando…" : "Crear credencial"}
-          </button>
-        </div>
-        <FormError error={state.error} />
-      </form>
-      <SecretResult state={state} />
+          </div>,
+          slot,
+        )}
+      <dialog ref={dialog} className="dialog modal-lg" aria-labelledby={`${uid}-title`}>
+        <form action={action} className="drawer-form">
+          <div className="drawer-head">
+            <div>
+              <h2 className="dialog-title" id={`${uid}-title`}>
+                Accesos de <code>{roleName}</code>
+              </h2>
+              <p className="hint">
+                keel quita lo que borres o cambies y da lo nuevo. La contraseña y el DSN no cambian; el servicio no
+                necesita redesplegarse.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm drawer-close"
+              aria-label="Cerrar"
+              onClick={() => dialog.current?.close()}
+            >
+              ✕
+            </button>
+          </div>
+          <div className="drawer-body">
+            <AccessEditor
+              engine={engine}
+              objects={objects}
+              rows={rows}
+              setRows={setRows}
+              roleName={roleName}
+              nextKey={nextKey}
+              defaultDatabase={defaultDatabase}
+            />
+            <input type="hidden" name="grants" value={JSON.stringify(next)} />
+            <FormError error={state.error} />
+          </div>
+          <div className="drawer-foot">
+            <button type="button" className="btn btn-outline" onClick={() => dialog.current?.close()}>
+              Cancelar
+            </button>
+            <button type="submit" className="btn" disabled={pending || !changed}>
+              {pending ? "Guardando…" : "Guardar accesos"}
+            </button>
+          </div>
+        </form>
+      </dialog>
     </>
   );
 }
@@ -651,6 +894,7 @@ export function ManagedRoleRow({
   roleId,
   roleName,
   writesTo,
+  access,
   children,
 }: {
   engine: Engine;
@@ -659,6 +903,8 @@ export function ManagedRoleRow({
   roleName: string;
   /** Where its DSN lives, if keel wrote it to a scope. */
   writesTo: string | null;
+  /** To edit its accesses: what it has and the databases and schemas the admin sees (none when they can't be read). */
+  access?: { grants: Grant[]; objects: { database: string; schemas: string[] }[]; defaultDatabase: string };
   /** The row's other cells. */
   children: ReactNode;
 }) {
@@ -680,6 +926,17 @@ export function ManagedRoleRow({
         {children}
         <td>
           <div className="row-actions">
+            {access && (
+              <EditAccessDialog
+                databaseId={databaseId}
+                roleId={roleId}
+                roleName={roleName}
+                engine={engine}
+                objects={access.objects}
+                grants={access.grants}
+                defaultDatabase={access.defaultDatabase}
+              />
+            )}
             <form action={rotate}>
               <ConfirmButton
                 variant="outline"

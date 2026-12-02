@@ -14,6 +14,7 @@ import {
   setDatabaseAdminAs,
   unlinkDatabaseAs,
   updateDatabaseAs,
+  updateDatabaseRoleAccessAs,
 } from "./databases";
 import { ApiError } from "./errors";
 import { Keyring } from "./secrets";
@@ -286,6 +287,66 @@ describe("database projects", () => {
     expect(await create([{ database: db, schema: SCHEMA, level: "read", tables: ["drop table x"] }])).toBe(400);
     expect(await create([{ database: db, schema: SCHEMA, level: "superuser" }])).toBe(400);
     expect(await server.query("SELECT 1 FROM pg_roles WHERE rolname = $1", [`bad_${suffix}`])).toEqual([]);
+  });
+
+  it("edits a role's access, audited, and only an admin can", async () => {
+    const t = await setup();
+    const now = t.clock.now();
+    const database = await linkDatabaseAs(t.deps, t.admin, { dokploy: DOKPLOY_URL }, now);
+    await setDatabaseAdminAs(t.deps, t.admin, database.id, { source: "dokploy" }, now);
+    const db = server.admin.database;
+    const roleName = `other_${suffix}`;
+    const { role } = await createDatabaseRoleAs(
+      t.deps,
+      t.admin,
+      database.id,
+      { roleName, grants: [{ database: db, schema: SCHEMA, level: "read" }] },
+      now,
+    );
+    const maintainer = await t.as("maintainer");
+    expect(
+      await statusOf(() =>
+        updateDatabaseRoleAccessAs(
+          t.deps,
+          maintainer,
+          database.id,
+          role.id,
+          { grants: [{ database: db, schema: SCHEMA, level: "write" }] },
+          now,
+        ),
+      ),
+    ).toBe(403);
+
+    const unchanged = await updateDatabaseRoleAccessAs(
+      t.deps,
+      t.admin,
+      database.id,
+      role.id,
+      { grants: [{ database: db, schema: SCHEMA, level: "read" }] },
+      now,
+    );
+    expect(unchanged.changed).toBe(false);
+
+    const edited = await updateDatabaseRoleAccessAs(
+      t.deps,
+      t.admin,
+      database.id,
+      role.id,
+      { grants: [{ database: db, schema: SCHEMA, level: "write" }] },
+      now,
+    );
+    expect(edited.changed).toBe(true);
+    expect(edited.role.grants).toEqual([{ database: db, schema: SCHEMA, level: "write" }]);
+    expect(
+      (await server.query("SELECT has_table_privilege($1, $2, 'INSERT') AS ok", [roleName, `${SCHEMA}.payments`]))[0]
+        ?.ok,
+    ).toBe(true);
+    const [entry] = await t.store.listAudit();
+    expect(entry).toMatchObject({
+      action: "database.role.update",
+      details: { role: roleName, removed: [{ level: "read" }], added: [{ level: "write" }] },
+    });
+    await revokeDatabaseRoleAs(t.deps, t.admin, database.id, role.id, now);
   });
 
   it("shows the password once when there is no scope, or when writing to it fails", async () => {

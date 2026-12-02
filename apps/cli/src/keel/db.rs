@@ -92,6 +92,12 @@ pub enum DbAction {
     },
     Create(CreateArgs),
     Apply(ApplyArgs),
+    Access {
+        db: String,
+        role: String,
+        add: Vec<Access>,
+        remove: Vec<String>,
+    },
     Rotate {
         db: String,
         role: String,
@@ -656,6 +662,12 @@ pub async fn db(ctx: &Ctx, action: DbAction) -> Result<()> {
         }
         DbAction::Create(args) => create(ctx, &db, args).await,
         DbAction::Apply(args) => apply(ctx, &db, args).await,
+        DbAction::Access {
+            db: name,
+            role,
+            add,
+            remove,
+        } => access(ctx, &db, &name, &role, add, remove).await,
         DbAction::Rotate {
             db: name,
             role,
@@ -1070,6 +1082,140 @@ async fn create(ctx: &Ctx, db: &Db, args: CreateArgs) -> Result<()> {
     secret_result(ctx, &out, &format!("Rol {role} creado."))
 }
 
+/// The grants after `--add` and `--remove`: an added schema already there changes level;
+/// a removed one must be there. Without a base, the project's own database.
+pub fn edit_grants(
+    current: &[Value],
+    add: &[Access],
+    remove: &[String],
+    default_db: &str,
+    mongo: bool,
+) -> std::result::Result<Vec<Value>, String> {
+    // In MongoDB a grant is a database (its `schema` is empty): `--remove pagos` names it.
+    let key = |g: &Value| -> (String, String) {
+        (
+            str_of(g, "database").to_owned(),
+            str_of(g, "schema").to_owned(),
+        )
+    };
+    let target = |raw: &str| -> (String, String) {
+        if mongo {
+            return (raw.trim().to_owned(), String::new());
+        }
+        match raw.split_once('.') {
+            Some((d, s)) => (d.trim().to_owned(), s.trim().to_owned()),
+            None => (default_db.to_owned(), raw.trim().to_owned()),
+        }
+    };
+    let mut grants: Vec<Value> = current.to_vec();
+    for raw in remove {
+        let wanted = target(raw);
+        let before = grants.len();
+        grants.retain(|g| key(g) != wanted);
+        if grants.len() == before {
+            return Err(format!("{raw}: el rol no tiene ese acceso"));
+        }
+    }
+    for a in add {
+        let database = a.database.clone().unwrap_or_else(|| default_db.to_owned());
+        let (database, schema) = if mongo {
+            (
+                a.database.clone().unwrap_or_else(|| a.schema.clone()),
+                String::new(),
+            )
+        } else {
+            (database, a.schema.clone())
+        };
+        let mut grant = json!({"database": database, "schema": schema, "level": a.level});
+        if let Some(existing) = grants
+            .iter_mut()
+            .find(|g| key(g) == (database.clone(), schema.clone()))
+        {
+            // A new level on a schema the role already has: an owner keeps owning what is there.
+            if a.level == "owner" && !mongo {
+                grant["existing"] = json!(true);
+            }
+            *existing = grant;
+        } else {
+            grants.push(grant);
+        }
+    }
+    if grants.is_empty() {
+        return Err("el rol se quedaría sin accesos: usa keel db revoke para borrarlo".into());
+    }
+    Ok(grants)
+}
+
+async fn access(
+    ctx: &Ctx,
+    db: &Db,
+    name: &str,
+    role: &str,
+    add: Vec<Access>,
+    remove: Vec<String>,
+) -> Result<()> {
+    let database = db.resolve(name).await?;
+    let id = str_of(&database, "id").to_owned();
+    let out = db
+        .call(Method::GET, &format!("/{}", seg(&id)), None)
+        .await?;
+    let managed = out["roles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| str_of(r, "roleName") == role || str_of(r, "id") == role)
+        .cloned()
+        .ok_or_else(|| {
+            fail(
+                Kind::ServiceNotFound,
+                format!(
+                    "keel no gestiona un rol {role} en {}.",
+                    str_of(&database, "name")
+                ),
+            )
+        })?;
+    let current = managed["grants"].as_array().cloned().unwrap_or_default();
+    if add.is_empty() && remove.is_empty() {
+        if ctx.json {
+            return print_json(&json!({"ok": true, "role": role, "grants": current}));
+        }
+        println!("{role}  {}", grants_label(&managed["grants"]));
+        return Ok(());
+    }
+    let grants = edit_grants(
+        &current,
+        &add,
+        &remove,
+        str_of(&database, "databaseName"),
+        is_mongo(&database),
+    )
+    .map_err(|e| fail(Kind::MissingInput, e))?;
+    let out = db
+        .call(
+            Method::PATCH,
+            &format!("/{}/roles/{}", seg(&id), seg(role)),
+            Some(json!({"grants": grants})),
+        )
+        .await?;
+    if ctx.json {
+        let mut value = out.clone();
+        value["ok"] = json!(true);
+        return print_json(&value);
+    }
+    if out["changed"] == false {
+        ui::info("Sin cambios.");
+    } else {
+        ui::success(&format!(
+            "Accesos de {role}: {}",
+            grants_label(&out["role"]["grants"])
+        ));
+    }
+    for warning in out["warnings"].as_array().into_iter().flatten() {
+        ui::warn(warning.as_str().unwrap_or_default());
+    }
+    Ok(())
+}
+
 /// Prints what keel answered after creating or rotating a role: where it wrote
 /// the DSN, or the password and DSN, shown only this once.
 fn secret_result(ctx: &Ctx, out: &Value, done: &str) -> Result<()> {
@@ -1190,6 +1336,60 @@ mod tests {
         );
         assert!(parse_map("svc=org/repo").is_ok());
         assert!(parse_map("svc=repo").is_err());
+    }
+
+    #[test]
+    fn edits_grants() {
+        let current = vec![
+            json!({"database": "app", "schema": "public", "level": "read"}),
+            json!({"database": "app", "schema": "hooks", "level": "owner"}),
+        ];
+        let grants = edit_grants(
+            &current,
+            &[
+                parse_access("public:write").unwrap(),
+                parse_access("other.x:read").unwrap(),
+            ],
+            &["hooks".into()],
+            "app",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            grants,
+            vec![
+                json!({"database": "app", "schema": "public", "level": "write"}),
+                json!({"database": "other", "schema": "x", "level": "read"}),
+            ]
+        );
+        assert!(
+            edit_grants(&current, &[], &["nope".into()], "app", false)
+                .unwrap_err()
+                .contains("nope")
+        );
+        assert!(
+            edit_grants(
+                &current,
+                &[],
+                &["public".into(), "app.hooks".into()],
+                "app",
+                false
+            )
+            .unwrap_err()
+            .contains("revoke")
+        );
+        let mongo = vec![json!({"database": "eventos", "schema": "", "level": "read"})];
+        assert_eq!(
+            edit_grants(
+                &mongo,
+                &[parse_access("eventos:readwrite").unwrap()],
+                &[],
+                "admin",
+                true
+            )
+            .unwrap(),
+            vec![json!({"database": "eventos", "schema": "", "level": "readwrite"})]
+        );
     }
 
     #[test]

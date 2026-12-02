@@ -1117,6 +1117,11 @@ export class Store {
     ]);
   }
 
+  /** What the role can reach, after an edit. */
+  async setDatabaseRoleGrants(id: string, grants: DatabaseGrant[]): Promise<void> {
+    await this.db.run("UPDATE database_roles SET grants = ? WHERE id = ?", [JSON.stringify(grants), id]);
+  }
+
   async deleteDatabaseRole(id: string): Promise<void> {
     await this.db.run("DELETE FROM database_roles WHERE id = ?", [id]);
   }

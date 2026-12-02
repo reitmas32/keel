@@ -259,11 +259,17 @@ const TABLE_PRIVILEGES: Record<Exclude<AccessLevel, "owner">, { tables: string; 
 };
 
 /** Applies the grants of one database, in one transaction. Returns warnings worth showing. */
-async function applyGrants(session: PgSession, role: string, grants: DatabaseGrant[]): Promise<string[]> {
+async function applyGrants(
+  session: PgSession,
+  role: string,
+  grants: DatabaseGrant[],
+  revoke: DatabaseGrant[] = [],
+): Promise<string[]> {
   const warnings: string[] = [];
   const r = quoteIdent(role);
   await session.query("BEGIN");
   try {
+    for (const grant of revoke) await revokeGrant(session, role, grant);
     for (const grant of grants) {
       const s = quoteIdent(grant.schema);
       const { rows } = await session.query(
@@ -325,6 +331,43 @@ async function applyGrants(session: PgSession, role: string, grants: DatabaseGra
     throw error;
   }
   return warnings;
+}
+
+/**
+ * Undoes one grant keel gave: the table privileges (and the defaults for the tables created later), the schema's USAGE
+ * and, for an owner, the schema itself and what is in it, which pass to the admin (nothing is dropped).
+ */
+async function revokeGrant(session: PgSession, role: string, grant: DatabaseGrant): Promise<void> {
+  const r = quoteIdent(role);
+  const s = quoteIdent(grant.schema);
+  const { rows } = await session.query(
+    "SELECT pg_get_userbyid(nspowner) AS owner, current_user AS me FROM pg_namespace WHERE nspname = $1",
+    [grant.schema],
+  );
+  if (rows.length === 0) return; // The schema is gone: nothing left to revoke.
+  const owner = String(rows[0]?.owner);
+  if (grant.level === "owner") {
+    if (owner === role) await takeOverSchema(session, String(rows[0]?.me), grant.schema);
+    return;
+  }
+  if (grant.tables?.length) {
+    for (const table of grant.tables) {
+      await session.query(`REVOKE ALL ON ${s}.${quoteIdent(table)} FROM ${r}`).catch(() => {});
+    }
+  } else {
+    await session.query(`REVOKE ALL ON ALL TABLES IN SCHEMA ${s} FROM ${r}`);
+    await session.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA ${s} FROM ${r}`);
+    await session.query("SAVEPOINT keel_defaults");
+    try {
+      const forOwner = `ALTER DEFAULT PRIVILEGES FOR ROLE ${quoteIdent(owner)} IN SCHEMA ${s}`;
+      await session.query(`${forOwner} REVOKE ALL ON TABLES FROM ${r}`);
+      await session.query(`${forOwner} REVOKE ALL ON SEQUENCES FROM ${r}`);
+      await session.query("RELEASE SAVEPOINT keel_defaults");
+    } catch {
+      await session.query("ROLLBACK TO SAVEPOINT keel_defaults");
+    }
+  }
+  await session.query(`REVOKE ALL ON SCHEMA ${s} FROM ${r}`);
 }
 
 /**
@@ -411,6 +454,46 @@ export async function createRole(
     throw error;
   }
   return { warnings, adopted };
+}
+
+/**
+ * Changes what a role keel manages can reach: undoes `remove` and applies `add`, one transaction per database (a level
+ * changed on a schema is in both). Databases it no longer reaches lose CONNECT. Returns warnings worth showing.
+ */
+export async function updateRoleGrants(
+  connector: PgConnector,
+  admin: PgConnection,
+  role: string,
+  change: { remove: DatabaseGrant[]; add: DatabaseGrant[]; keep: DatabaseGrant[] },
+): Promise<{ warnings: string[] }> {
+  const removed = byDatabase(change.remove);
+  const added = byDatabase(change.add);
+  const reached = new Set([...change.keep, ...change.add].map((g) => g.database));
+  const warnings: string[] = [];
+  await withSession(connector, admin, async (session) => {
+    if (!(await roleExists(session, role)))
+      throw new PgAdminError(`El rol ${role} ya no existe en este Postgres.`, 404);
+    await joinRole(session, role);
+    for (const database of added.keys()) {
+      await session.query(`GRANT CONNECT ON DATABASE ${quoteIdent(database)} TO ${quoteIdent(role)}`);
+    }
+  });
+  for (const database of new Set([...removed.keys(), ...added.keys()])) {
+    warnings.push(
+      ...(await withSession(connector, { ...admin, database }, (session) =>
+        applyGrants(session, role, added.get(database) ?? [], removed.get(database) ?? []),
+      )),
+    );
+  }
+  const gone = [...removed.keys()].filter((d) => !reached.has(d));
+  if (gone.length > 0) {
+    await withSession(connector, admin, async (session) => {
+      for (const database of gone) {
+        await session.query(`REVOKE CONNECT ON DATABASE ${quoteIdent(database)} FROM ${quoteIdent(role)}`);
+      }
+    });
+  }
+  return { warnings };
 }
 
 /** Changes a role's password (as a SCRAM verifier). */
