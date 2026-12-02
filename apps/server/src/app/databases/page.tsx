@@ -31,7 +31,7 @@ export default async function DatabasesPage() {
 
       {databases.length > 0 ? (
         <div className="table-wrap">
-          <table className="table">
+          <table className="table plain-links">
             <thead>
               <tr>
                 <th>Base</th>
