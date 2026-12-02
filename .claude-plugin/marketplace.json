@@ -39,7 +39,19 @@
       "description": "Use the keel CLI safely: create, promote, approve and deploy versions through keel once CI passes, roll back automatically on failure, freeze scopes, read deploys, changes, status and redacted logs, manage Postgres and MongoDB users and their DSNs with keel db, and change Dokploy only through reviewed plans a person approves — never secrets on the command line.",
       "version": "0.7.0",
       "category": "deployment",
-      "keywords": ["keel", "deploy", "rollback", "dokploy", "ci", "logs", "env", "compose", "database", "postgres", "mongodb"]
+      "keywords": [
+        "keel",
+        "deploy",
+        "rollback",
+        "dokploy",
+        "ci",
+        "logs",
+        "env",
+        "compose",
+        "database",
+        "postgres",
+        "mongodb"
+      ]
     }
   ]
 }
