@@ -90,6 +90,13 @@ keel plan env-copy --from staging/api --to production/api --key STRIPE_KEY --key
 keel apply --plan <id> --approve <token>        # una persona revisó el plan
 ```
 
+`keel plan setup-server --server <nombre o id> --ssh-key <llave privada> [--ssh-user opsadmin] [--host <ip>] [--swarm-advertise tailscale]` corre el «Setup Server» de Dokploy en un server que ya está dado de alta en Dokploy (darlo de alta es aparte). La IP sale de Dokploy; `--host` solo la confirma y, si no coincide, el plan se rechaza. El apply, en una terminal:
+
+1. Pide a Dokploy el script (`server.getDefaultCommand`); si ya no es el del plan (sha256), se rechaza.
+2. Entra por SSH como `--ssh-user` solo con la llave, verificando la llave de host contra `~/.ssh/known_hosts` (una nueva se muestra con su huella y hay que aceptarla). La contraseña de sudo se pide oculta y viaja por el stdin de `sudo -S`: nunca en argv, el plan, el audit log ni la salida.
+3. Como root: rotación de logs en `/etc/docker/daemon.json` (json-file, 10m × 3) sin tocar lo demás, con backup `.bak-<fecha>` si cambia; grupo `dokploy-mgmt` y `/etc/dokploy`; el script de Dokploy (archivo temporal, stdin cerrado, se borra); `deployer` en el grupo `docker`. Con `--swarm-advertise tailscale`, si Swarm no está activo, `docker swarm init --advertise-addr <tailscale ip -4>`.
+4. `server.validate`: si algo sale en `false`, termina con error. Una copia del script queda en `<state-dir>/setup-server/` y el apply en `audit.jsonl`.
+
 La configuración vive en `~/.keel/dokploy/` (`instances/<org>.env` con `DOKPLOY_URL` y `DOKPLOY_API_KEY`, permisos 600). Si ya usabas dokploy-agent, keel lee `~/.config/dokploy-agent` hasta que corras `keel config migrate`. Sin esa configuración, los comandos de versiones y deploys funcionan igual.
 
 Un servicio de Dokploy que es un scope de keel se despliega solo con keel: `keel plan deploy|redeploy` sobre él se rechaza (`keel_managed`) y un cambio de env no puede tocar su variable del tag. Así ningún deploy se salta el CI ni deja desactualizado `keel scopes` o `keel rollback`.

@@ -1338,6 +1338,33 @@ mod tests {
             .is_ok()
         );
         assert!(parse(&["plan", "prune", "--all", "-y"]).is_ok());
+        assert!(
+            parse(&[
+                "plan",
+                "setup-server",
+                "--server",
+                "dev2",
+                "--ssh-key",
+                "/tmp/k",
+                "--swarm-advertise",
+                "tailscale"
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["plan", "setup-server", "--server", "dev2"]).is_err());
+        assert!(
+            parse(&[
+                "plan",
+                "setup-server",
+                "--server",
+                "dev2",
+                "--ssh-key",
+                "/tmp/k",
+                "--swarm-advertise",
+                "public"
+            ])
+            .is_err()
+        );
         assert!(parse(&["compose", "diff", "docs", "--file", "/tmp/x.yaml"]).is_ok());
         assert!(parse(&["get", "logs", "core", "--tail", "-1"]).is_err());
     }
