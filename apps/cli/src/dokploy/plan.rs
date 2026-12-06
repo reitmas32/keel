@@ -143,6 +143,23 @@ pub enum PlannedAction {
     },
     /// A POST to a procedure listed in `security.raw_post_allowlist`.
     RawPost { procedure: String, body: Value },
+    /// Dokploy's «Setup Server» on a registered remote server, run by keel
+    /// over SSH as an admin with sudo. Only the script's sha256 is kept; the
+    /// sudo password is typed at apply time and never stored.
+    SetupServer {
+        server_id: String,
+        server_name: String,
+        /// The IP Dokploy has for the server.
+        host: String,
+        ssh_port: u16,
+        ssh_user: String,
+        /// Path of the private key; the key itself is never read by keel.
+        ssh_key: String,
+        script_sha256: String,
+        script_lines: usize,
+        #[serde(default)]
+        swarm_advertise: Option<crate::dokploy::setup_server::SwarmAdvertise>,
+    },
 }
 
 impl PlannedAction {
@@ -163,6 +180,7 @@ impl PlannedAction {
             Self::MountCreate { .. } => WriteEndpoint::MountCreate,
             Self::ComposeCreate { .. } => WriteEndpoint::ComposeCreate,
             Self::RawPost { procedure, .. } => WriteEndpoint::Raw(procedure.clone()),
+            Self::SetupServer { .. } => WriteEndpoint::SetupServer,
         }
     }
     pub fn operation_name(&self) -> String {
@@ -342,6 +360,24 @@ impl PlannedAction {
             Self::RawPost { procedure, body } => {
                 json!({"procedure": procedure, "body": crate::dokploy::redact::redact(body.clone())})
             }
+            Self::SetupServer {
+                server_id,
+                server_name,
+                host,
+                ssh_port,
+                ssh_user,
+                ssh_key,
+                script_sha256,
+                script_lines,
+                swarm_advertise,
+            } => json!({
+                "server": server_name, "server_id": server_id, "host": host, "ssh_port": ssh_port,
+                "ssh_user": ssh_user, "ssh_key": ssh_key,
+                "script_sha256": script_sha256, "script_lines": script_lines,
+                "swarm_advertise": swarm_advertise,
+                "steps": crate::dokploy::setup_server::steps(*swarm_advertise),
+                "note": "la contraseña de sudo se pide oculta al aplicar y nunca se guarda; si el script de Dokploy cambia antes del apply, el apply se rechaza"
+            }),
         }
     }
 }
@@ -672,6 +708,9 @@ pub fn request_body(plan: &Plan) -> Result<Value> {
             Ok(body)
         }
         PlannedAction::RawPost { body, .. } => Ok(body.clone()),
+        PlannedAction::SetupServer { .. } => {
+            bail!("setup-server no es una llamada a la API de Dokploy")
+        }
     }
 }
 

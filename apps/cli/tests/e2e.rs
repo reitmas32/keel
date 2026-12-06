@@ -558,6 +558,103 @@ async fn dokploy_plans_respect_keel_scopes() {
     assert_eq!(status["scopes"][0]["dokploy_status"], "done");
 }
 
+async fn mount_setup_script(dokploy: &MockServer, script: &str) {
+    Mock::given(method("GET"))
+        .and(path("/api/server.all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"serverId": "srv-dev2", "name": "dev2", "ipAddress": "203.0.113.7", "port": 22},
+            {"serverId": "srv-other", "name": "other", "ipAddress": "203.0.113.8", "port": 22}
+        ])))
+        .mount(dokploy)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/server.getDefaultCommand"))
+        .and(query_param("serverId", "srv-dev2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!(script)))
+        .mount(dokploy)
+        .await;
+}
+
+#[tokio::test]
+async fn setup_server_plans_and_refuses_a_changed_script() {
+    let keel = fake_keel().await;
+    let dokploy = MockServer::start().await;
+    mount_setup_script(&dokploy, "#!/bin/bash\ninstall docker v1\n").await;
+    let w = world(&keel.uri());
+    w.dokploy(&dokploy.uri());
+    let key = w.outside.join("id_dev2");
+    std::fs::write(&key, "not a real key").unwrap();
+    let key = key.to_str().unwrap();
+
+    // --host only confirms the IP Dokploy has.
+    let out = w.keel(
+        &w.outside,
+        &[
+            "plan",
+            "setup-server",
+            "--server",
+            "dev2",
+            "--ssh-key",
+            key,
+            "--host",
+            "198.51.100.1",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(20),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let out = w.keel(
+        &w.outside,
+        &[
+            "plan",
+            "setup-server",
+            "--server",
+            "DEV2",
+            "--ssh-key",
+            key,
+            "--host",
+            "203.0.113.7",
+            "--swarm-advertise",
+            "tailscale",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let plan = json_of(&out);
+    assert_eq!(plan["operation"], "server.setup (ssh)");
+    let changes = &plan["changes"];
+    assert_eq!(changes["server_id"], "srv-dev2");
+    assert_eq!(changes["host"], "203.0.113.7");
+    assert_eq!(changes["ssh_user"], "opsadmin");
+    assert_eq!(changes["swarm_advertise"], "tailscale");
+    assert_eq!(changes["script_lines"], 2);
+    assert!(!plan.to_string().contains("install docker"));
+
+    // Dokploy now hands out another script: the apply is refused before SSH.
+    dokploy.reset().await;
+    mount_setup_script(&dokploy, "#!/bin/bash\ninstall docker v2\n").await;
+    let id = plan["plan_id"].as_str().unwrap();
+    let token = plan["approval_token_sha256"].as_str().unwrap();
+    let out = w.keel(&w.outside, &["apply", "--plan", id, "--approve", token]);
+    assert_eq!(
+        out.status.code(),
+        Some(24),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(json_of(&out)["error"]["kind"], "drift");
+    // Refused before it was claimed: still pending.
+    let shown = w.keel(&w.outside, &["plan", "show", id]);
+    assert_eq!(json_of(&shown)["status"], "pending");
+}
+
 #[tokio::test]
 async fn dokploy_needs_a_config_but_keel_commands_do_not() {
     let keel = fake_keel().await;

@@ -245,6 +245,31 @@ pub enum PlanCommand {
     ComposeSettings(ComposeSettingsArgs),
     /// POST a un procedimiento de security.raw_post_allowlist.
     RawPost(RawPostArgs),
+    /// Corre el «Setup Server» de Dokploy por SSH en un server ya dado de alta en Dokploy.
+    #[command(
+        after_help = "Ejemplo:\n  keel plan setup-server --server dev2 --ssh-key ~/.ssh/dev2 --swarm-advertise tailscale\n  keel apply --plan <id> --approve <token>\n\nEntra como --ssh-user (opsadmin) solo con la llave; la contraseña de sudo se pide oculta al\naplicar y viaja por el stdin de sudo -S, nunca en argv, el plan ni el audit log. Una llave de\nhost que no está en ~/.ssh/known_hosts se muestra y hay que aceptarla. El apply se rechaza si el\nscript de Dokploy cambió desde el plan, y sale con error si server.validate trae algo en false."
+    )]
+    SetupServer(SetupServerArgs),
+}
+#[derive(Args)]
+pub struct SetupServerArgs {
+    #[command(flatten)]
+    target: Target,
+    /// Nombre o id del server en Dokploy (ver get servers). Su IP sale de ahí.
+    #[arg(long)]
+    server: String,
+    /// Ruta a la llave privada SSH. Solo la ruta: keel no la lee ni la copia, se la pasa a ssh.
+    #[arg(long, value_name = "RUTA")]
+    ssh_key: PathBuf,
+    /// Usuario SSH con sudo (root no entra por SSH y deployer no tiene sudo).
+    #[arg(long, default_value = "opsadmin")]
+    ssh_user: String,
+    /// IP esperada del server; si no coincide con la de Dokploy, el plan se rechaza.
+    #[arg(long)]
+    host: Option<String>,
+    /// Inicializa Swarm (si no está activo) anunciado en esta red.
+    #[arg(long, value_enum)]
+    swarm_advertise: Option<crate::dokploy::setup_server::SwarmAdvertise>,
 }
 #[derive(Args)]
 pub struct ComposeUpdateArgs {
@@ -1419,6 +1444,7 @@ pub(crate) async fn api(config: &Config, target: &Target, filter: Option<&str>) 
         {"plan": "mongo-create", "procedures": "mongo.create + mongo.update (memory limit)"},
         {"plan": "backup-create", "procedures": "backup.create"},
         {"plan": "raw-post", "procedures": config.security.raw_post_allowlist},
+        {"plan": "setup-server", "procedures": "server.getDefaultCommand + script por SSH (sudo) + server.validate"},
     ]);
     // Reads with their own command: the raw answer would carry secrets.
     let logs = json!([
@@ -1976,6 +2002,22 @@ pub(crate) async fn create_plan(config: &Config, state: &Path, command: PlanComm
                 },
             )
         }
+        PlanCommand::SetupServer(args) => {
+            let instance = args.target.resolve(config)?;
+            let client = DokployClient::new(instance)?;
+            let action = crate::dokploy::setup_server::plan_action(
+                &client,
+                crate::dokploy::setup_server::PlanArgs {
+                    server: &args.server,
+                    ssh_key: &args.ssh_key,
+                    ssh_user: &args.ssh_user,
+                    host: args.host.as_deref(),
+                    swarm_advertise: args.swarm_advertise,
+                },
+            )
+            .await?;
+            (instance, action)
+        }
         PlanCommand::RawPost(args) => {
             let instance = args.target.resolve(config)?;
             validate_procedure(&args.procedure)?;
@@ -2128,6 +2170,7 @@ pub(crate) fn plan_target(command: &PlanCommand) -> &Target {
         PlanCommand::ComposeCreate(a) => &a.target,
         PlanCommand::ComposeSettings(a) => &a.target,
         PlanCommand::RawPost(a) => &a.target,
+        PlanCommand::SetupServer(a) => &a.target,
     }
 }
 
@@ -2301,6 +2344,15 @@ pub(crate) async fn apply(config: &Config, state: &Path, args: ApplyArgs) -> Res
     if instance.approval(&config.security) == ApprovalMode::Terminal {
         approval::confirm_in_terminal(&reviewed)?;
     }
+    let client = DokployClient::new(instance)?;
+    // setup-server checks the script, the host key and the sudo password
+    // before the plan is claimed, so a refusal there leaves it runnable.
+    let prepared = match &reviewed.action {
+        PlannedAction::SetupServer { .. } => {
+            Some(crate::dokploy::setup_server::prepare(&client, &reviewed).await?)
+        }
+        _ => None,
+    };
     let plan = plan::claim(state, &args.plan)?;
     if plan.digest != reviewed.digest {
         refuse!(
@@ -2308,8 +2360,13 @@ pub(crate) async fn apply(config: &Config, state: &Path, args: ApplyArgs) -> Res
             "el plan cambió entre la revisión y el apply"
         );
     }
-    let client = DokployClient::new(instance)?;
-    match execute(&client, state, &plan).await {
+    let result = match prepared {
+        Some(prepared) => {
+            crate::dokploy::setup_server::execute(&client, state, &plan, prepared).await
+        }
+        None => execute(&client, state, &plan).await,
+    };
+    match result {
         Ok(mut output) => {
             plan::audit_success(state, &plan)?;
             output["target"] = json!({"instance": instance.label(), "base_url": instance.base_url});
@@ -2422,6 +2479,11 @@ pub(crate) async fn execute(client: &DokployClient, state: &Path, plan: &Plan) -
                 "memory_limit_bytes": memory_limit_bytes,
                 "next_step": "despliégalo con plan deploy"
             }));
+        }
+        PlannedAction::SetupServer { .. } => {
+            bail!(
+                "setup-server corre por SSH: se aplica con `keel apply`, no con una llamada a la API"
+            )
         }
         _ => {}
     }
