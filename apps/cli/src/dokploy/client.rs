@@ -354,6 +354,8 @@ pub enum WriteEndpoint {
     SaveEnvironment(ServiceKind),
     Action(ServiceKind, ServiceAction),
     Raw(String),
+    /// Dokploy's «Setup Server» run by keel over SSH; never a POST.
+    SetupServer,
 }
 
 impl WriteEndpoint {
@@ -368,6 +370,7 @@ impl WriteEndpoint {
             Self::SaveEnvironment(kind) => format!("{}.saveEnvironment", kind.router()),
             Self::Action(kind, action) => format!("{}.{}", kind.router(), action.name()),
             Self::Raw(procedure) => procedure.clone(),
+            Self::SetupServer => "server.setup (ssh)".into(),
         }
     }
 }

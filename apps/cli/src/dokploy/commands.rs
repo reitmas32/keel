@@ -245,6 +245,48 @@ pub enum PlanCommand {
     ComposeSettings(ComposeSettingsArgs),
     /// POST a un procedimiento de security.raw_post_allowlist.
     RawPost(RawPostArgs),
+    /// Corre el «Setup Server» de Dokploy por SSH; da de alta el server en Dokploy si no está.
+    #[command(
+        after_help = "Ejemplos:\n  keel plan setup-server --server dev2 --ssh-key ~/.ssh/dev2 --swarm-advertise tailscale\n  keel plan setup-server --server dev3 --host 100.64.0.7 --ssh-key ~/.ssh/dev3 --deployer-key ~/.ssh/dev3-deployer\n  keel apply --plan <id> --approve <token>\n  keel plan setup-server --server dev2 --ssh-key ~/.ssh/dev2 --apply   (revisa y aplica en un paso)\n\nCon --apply, keel muestra el plan y pregunta «¿Aplico este plan? [s/N]»: con «s» sigue como keel apply\n(contraseña de sudo, huella del host, validate) y el audit log lo marca interactive_same_command; con\notra respuesta el plan queda pendiente. Solo en una terminal interactiva y nunca con --json.\n\nSi --server no está en Dokploy, el plan lo da de alta (sshKey.create <server>-deploy si no existe y\nserver.create con --server-user y --port) y exige --host y --deployer-key; si ya está, no lo toca.\nLa privada de deployer se lee solo al aplicar y nunca va al plan, al audit log ni a la salida.\n\nEntra como --ssh-user (opsadmin) solo con la llave; la contraseña de sudo se pide oculta al\naplicar y viaja por el stdin de sudo -S, nunca en argv, el plan ni el audit log. Una llave de\nhost que no está en ~/.ssh/known_hosts se muestra y hay que aceptarla. El apply se rechaza si el\nscript de Dokploy cambió desde el plan (si el server ya existía), y sale con error si server.validate trae algo en false."
+    )]
+    SetupServer(SetupServerArgs),
+}
+#[derive(Args)]
+pub struct SetupServerArgs {
+    #[command(flatten)]
+    target: Target,
+    /// Nombre o id del server en Dokploy (ver get servers). Su IP sale de ahí.
+    #[arg(long)]
+    server: String,
+    /// Ruta a la llave privada SSH. Solo la ruta: keel no la lee ni la copia, se la pasa a ssh.
+    #[arg(long, value_name = "RUTA")]
+    ssh_key: PathBuf,
+    /// Usuario SSH con sudo (root no entra por SSH y deployer no tiene sudo).
+    #[arg(long, default_value = "opsadmin")]
+    ssh_user: String,
+    /// IP esperada del server; si no coincide con la de Dokploy, el plan se rechaza.
+    #[arg(long)]
+    host: Option<String>,
+    /// Inicializa Swarm (si no está activo) anunciado en esta red, antes del script de
+    /// Dokploy (que si no lo hace en la IP pública). Sin Docker, en ubuntu/debian lo instala
+    /// antes como lo haría el script (su DOCKER_VERSION, get.docker.com). Uno ya activo en otra
+    /// IP solo se avisa.
+    #[arg(long, value_enum)]
+    swarm_advertise: Option<crate::dokploy::setup_server::SwarmAdvertise>,
+    /// Solo si el server no está en Dokploy: la llave privada de deployer, que se sube
+    /// como `<server>-deploy`. Se lee solo al aplicar; el plan guarda su huella.
+    #[arg(long, value_name = "RUTA")]
+    deployer_key: Option<PathBuf>,
+    /// Solo al darlo de alta: el usuario con el que Dokploy entra al server.
+    #[arg(long, default_value = "deployer")]
+    server_user: String,
+    /// Solo al darlo de alta: puerto SSH (22 por defecto). Si ya existe, se usa el de Dokploy.
+    #[arg(long)]
+    port: Option<u16>,
+    /// Muestra el plan y pregunta «¿Aplico este plan? [s/N]»: con «s» lo aplica en el mismo
+    /// comando; con otra respuesta queda pendiente. Solo en una terminal, nunca con --json.
+    #[arg(long)]
+    apply: bool,
 }
 #[derive(Args)]
 pub struct ComposeUpdateArgs {
@@ -1419,6 +1461,7 @@ pub(crate) async fn api(config: &Config, target: &Target, filter: Option<&str>) 
         {"plan": "mongo-create", "procedures": "mongo.create + mongo.update (memory limit)"},
         {"plan": "backup-create", "procedures": "backup.create"},
         {"plan": "raw-post", "procedures": config.security.raw_post_allowlist},
+        {"plan": "setup-server", "procedures": "server.getDefaultCommand + script por SSH (sudo) + server.validate"},
     ]);
     // Reads with their own command: the raw answer would carry secrets.
     let logs = json!([
@@ -1440,8 +1483,19 @@ pub(crate) async fn api(config: &Config, target: &Target, filter: Option<&str>) 
 
 // --------------------------------------------------------------------- plans
 
-pub(crate) async fn create_plan(config: &Config, state: &Path, command: PlanCommand) -> Result<()> {
+pub(crate) async fn create_plan(
+    config: &Config,
+    state: &Path,
+    command: PlanCommand,
+    json_output: bool,
+) -> Result<()> {
     use crate::dokploy::extra::{self, Intent, keel_guard};
+    // `--apply` stands in for a person running `keel apply`: it needs one at
+    // a terminal, checked before anything is read or saved.
+    let review_and_apply = matches!(&command, PlanCommand::SetupServer(a) if a.apply);
+    if review_and_apply {
+        same_command_approval_allowed(json_output, crate::ui::interactive())?;
+    }
     let selected_by = plan_target(&command).selection(config)?.selected_by;
     let mut keel_note: Option<String> = None;
     let (instance, action) = match command {
@@ -1976,6 +2030,25 @@ pub(crate) async fn create_plan(config: &Config, state: &Path, command: PlanComm
                 },
             )
         }
+        PlanCommand::SetupServer(args) => {
+            let instance = args.target.resolve(config)?;
+            let client = DokployClient::new(instance)?;
+            let action = crate::dokploy::setup_server::plan_action(
+                &client,
+                crate::dokploy::setup_server::PlanArgs {
+                    server: &args.server,
+                    ssh_key: &args.ssh_key,
+                    ssh_user: &args.ssh_user,
+                    host: args.host.as_deref(),
+                    swarm_advertise: args.swarm_advertise,
+                    deployer_key: args.deployer_key.as_deref(),
+                    server_user: &args.server_user,
+                    port: args.port,
+                },
+            )
+            .await?;
+            (instance, action)
+        }
         PlanCommand::RawPost(args) => {
             let instance = args.target.resolve(config)?;
             validate_procedure(&args.procedure)?;
@@ -2032,7 +2105,65 @@ pub(crate) async fn create_plan(config: &Config, state: &Path, command: PlanComm
             approval::short_id(&plan)
         ));
     }
+    if review_and_apply {
+        output["next_step"] = json!("revisa el plan y responde abajo");
+        print_json(&output)?;
+        eprint!("¿Aplico este plan? [s/N] ");
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        std::io::BufRead::read_line(&mut std::io::stdin().lock(), &mut answer)?;
+        if !answer_approves(&answer) {
+            return print_json(&left_pending(&plan));
+        }
+        return apply_plan(
+            config,
+            state,
+            &plan.id.to_string(),
+            &plan.digest,
+            Some(SAME_COMMAND_APPROVAL),
+        )
+        .await;
+    }
     print_json(&output)
+}
+
+/// What the audit log records for a plan approved by `plan … --apply`.
+pub(crate) const SAME_COMMAND_APPROVAL: &str = "interactive_same_command";
+
+/// `plan … --apply` is a person's approval: only at a terminal, never for JSON.
+pub(crate) fn same_command_approval_allowed(json_output: bool, interactive: bool) -> Result<()> {
+    if json_output {
+        refuse!(
+            Kind::TerminalApprovalRequired,
+            "--apply pide la aprobación de una persona en la terminal: no se combina con --json; crea el plan sin --apply y aplícalo con `keel apply`"
+        );
+    }
+    if !interactive {
+        refuse!(
+            Kind::TerminalApprovalRequired,
+            "--apply necesita una persona en una terminal interactiva (stdin y stdout); aquí no hay TTY. Crea el plan sin --apply y aplícalo con `keel apply`"
+        );
+    }
+    Ok(())
+}
+
+/// Only an explicit yes applies; anything else, an empty line included, does not.
+pub(crate) fn answer_approves(answer: &str) -> bool {
+    matches!(
+        answer.trim().to_lowercase().as_str(),
+        "s" | "si" | "sí" | "y" | "yes"
+    )
+}
+
+/// The answer to a plan that was not approved: it stays pending.
+pub(crate) fn left_pending(plan: &Plan) -> Value {
+    json!({
+        "ok": true, "applied": false, "plan_id": plan.id, "expires_at": plan.expires_at,
+        "next_step": format!(
+            "no se aplicó; el plan queda pendiente hasta que caduque: keel apply --plan {} --approve {}",
+            plan.id, plan.digest
+        )
+    })
 }
 
 /// A pending plan as a harness needs it after losing its conversation:
@@ -2128,6 +2259,7 @@ pub(crate) fn plan_target(command: &PlanCommand) -> &Target {
         PlanCommand::ComposeCreate(a) => &a.target,
         PlanCommand::ComposeSettings(a) => &a.target,
         PlanCommand::RawPost(a) => &a.target,
+        PlanCommand::SetupServer(a) => &a.target,
     }
 }
 
@@ -2287,11 +2419,22 @@ pub(crate) fn validate_schedule(schedule: &str) -> Result<()> {
 // --------------------------------------------------------------------- apply
 
 pub(crate) async fn apply(config: &Config, state: &Path, args: ApplyArgs) -> Result<()> {
+    apply_plan(config, state, &args.plan, &args.approve, None).await
+}
+
+/// `keel apply`, or the end of `plan … --apply` (`approval` says so in the audit log).
+pub(crate) async fn apply_plan(
+    config: &Config,
+    state: &Path,
+    plan_id: &str,
+    approve: &str,
+    approval: Option<&str>,
+) -> Result<()> {
     // Everything that can refuse happens before the plan is claimed, so a
     // refusal leaves it runnable; once claimed it can never run twice.
-    let reviewed = plan::load(state, &args.plan)?;
+    let reviewed = plan::load(state, plan_id)?;
     reviewed.verify()?;
-    if args.approve != reviewed.digest {
+    if approve != reviewed.digest {
         refuse!(
             Kind::ApprovalMismatch,
             "el token de aprobación no corresponde al plan revisado"
@@ -2301,22 +2444,36 @@ pub(crate) async fn apply(config: &Config, state: &Path, args: ApplyArgs) -> Res
     if instance.approval(&config.security) == ApprovalMode::Terminal {
         approval::confirm_in_terminal(&reviewed)?;
     }
-    let plan = plan::claim(state, &args.plan)?;
+    let client = DokployClient::new(instance)?;
+    // setup-server checks the script, the host key and the sudo password
+    // before the plan is claimed, so a refusal there leaves it runnable.
+    let prepared = match &reviewed.action {
+        PlannedAction::SetupServer { .. } => {
+            Some(crate::dokploy::setup_server::prepare(&client, &reviewed).await?)
+        }
+        _ => None,
+    };
+    let plan = plan::claim(state, plan_id)?;
     if plan.digest != reviewed.digest {
         refuse!(
             Kind::PlanUnavailable,
             "el plan cambió entre la revisión y el apply"
         );
     }
-    let client = DokployClient::new(instance)?;
-    match execute(&client, state, &plan).await {
+    let result = match prepared {
+        Some(prepared) => {
+            crate::dokploy::setup_server::execute(&client, state, &plan, prepared).await
+        }
+        None => execute(&client, state, &plan).await,
+    };
+    match result {
         Ok(mut output) => {
-            plan::audit_success(state, &plan)?;
+            plan::audit_success(state, &plan, approval)?;
             output["target"] = json!({"instance": instance.label(), "base_url": instance.base_url});
             print_json(&output)
         }
         Err(error) => {
-            plan::audit_failure(state, &plan, &error.to_string())?;
+            plan::audit_failure(state, &plan, &error.to_string(), approval)?;
             Err(error)
         }
     }
@@ -2422,6 +2579,11 @@ pub(crate) async fn execute(client: &DokployClient, state: &Path, plan: &Plan) -
                 "memory_limit_bytes": memory_limit_bytes,
                 "next_step": "despliégalo con plan deploy"
             }));
+        }
+        PlannedAction::SetupServer { .. } => {
+            bail!(
+                "setup-server corre por SSH: se aplica con `keel apply`, no con una llamada a la API"
+            )
         }
         _ => {}
     }
@@ -2762,6 +2924,56 @@ pub(crate) fn safe_compose_view(content: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_command_approval_needs_a_person_at_a_terminal() {
+        for (json_output, interactive) in [(true, true), (false, false), (true, false)] {
+            let error = same_command_approval_allowed(json_output, interactive).unwrap_err();
+            let failure = error.downcast_ref::<failure::Failure>().unwrap();
+            assert_eq!(failure.kind, Kind::TerminalApprovalRequired);
+        }
+        assert!(same_command_approval_allowed(false, true).is_ok());
+    }
+
+    #[test]
+    fn only_an_explicit_yes_applies() {
+        for yes in ["s\n", "S", "si", "sí\n", "y", "yes"] {
+            assert!(answer_approves(yes), "{yes}");
+        }
+        for no in ["", "\n", "n", "no", "N\n", "sip", "ok"] {
+            assert!(!answer_approves(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn a_no_leaves_the_plan_pending() {
+        let state = tempfile::tempdir().unwrap();
+        let plan = Plan::new(
+            "org".into(),
+            "prod".into(),
+            PlannedAction::ServiceAction {
+                service_kind: ServiceKind::Compose,
+                service_id: "c1".into(),
+                label: "shop/production/web".into(),
+                action: ServiceAction::Redeploy,
+            },
+            300,
+        )
+        .unwrap();
+        plan::save(state.path(), &plan).unwrap();
+        assert!(!answer_approves("n\n"));
+        let output = left_pending(&plan);
+        assert_eq!(output["applied"], false);
+        let next = output["next_step"].as_str().unwrap();
+        assert!(next.contains(&format!(
+            "keel apply --plan {} --approve {}",
+            plan.id, plan.digest
+        )));
+        let pending = pending_plans(state.path()).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, plan.id);
+        assert!(!state.path().join("audit.jsonl").exists());
+    }
 
     fn get(args: &[&str]) -> GetCommand {
         use clap::Parser;

@@ -14,6 +14,7 @@ pub mod net;
 pub mod paths;
 pub mod plan;
 pub mod redact;
+pub mod setup_server;
 
 use anyhow::Result;
 use serde::Serialize;

@@ -2,7 +2,7 @@
 name: keel-cli
 description: Operate releases, database credentials and Dokploy with the keel CLI safely — create, promote, approve and deploy versions through the keel server after CI passes, roll back, freeze scopes, read versions, changes, deploys, status and redacted logs; create, rotate and revoke Postgres and MongoDB users with `keel db`; and change anything else on Dokploy (env, Compose, mounts, new databases, backups, start/stop) only through expiring plans a person approves. Use when the user wants to deploy, ship, promote, approve or roll back a version, freeze deploys, or see what a deploy would change; asks what runs where, whether a service is up, for logs, or why a deploy failed; needs a database user, DSN or password rotation for a service; wants to change an env variable, edit a Compose, add a mount, create a database or backup, start, stop or redeploy on Dokploy; prepare a repo for keel; or when a keel command fails (keel_managed, locked, unauthorized, forbidden, drift, ci_failed) — even without naming keel.
 metadata:
-  version: "0.12.0"
+  version: "0.13.0"
   owner: fundathyon
 ---
 
@@ -113,6 +113,7 @@ keel context --json      # keel org and app (this repo); Dokploy instance and wh
 | Logs or deploy log of any Dokploy service | `keel get logs`, `keel get deploy-log` |
 | Env variables, Compose, mounts, databases, backups, start/stop | `keel plan …` → `keel apply` |
 | Redeploy a service that is **not** a keel scope | `keel plan redeploy` → `keel apply` |
+| Run Dokploy's «Setup Server» on a remote server (registering it in Dokploy if it is not there) | `keel plan setup-server --server <name or id> --ssh-key <path> [--host <tailscale ip> --deployer-key <path>]` → the person runs `keel apply` in their own terminal (it asks for the sudo password and, for a new host key, a confirmation) |
 | Redeploy a keel scope at the version it already runs | `keel deploy -s <scope> -v <current version>` |
 
 `keel deploys` lists deploys that went through keel; `keel get deployments`

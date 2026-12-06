@@ -945,7 +945,9 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
             print_json(&extra::prune_plans(&state()?, all)?)
         }
-        Command::Plan { command } => dk::create_plan(&config()?, &state()?, command).await,
+        Command::Plan { command } => {
+            dk::create_plan(&config()?, &state()?, command, ctx.json).await
+        }
         Command::Apply(args) => dk::apply(&config()?, &state()?, args).await,
         Command::Backup {
             command: BackupCommand::Compose(args),
@@ -1338,6 +1340,33 @@ mod tests {
             .is_ok()
         );
         assert!(parse(&["plan", "prune", "--all", "-y"]).is_ok());
+        assert!(
+            parse(&[
+                "plan",
+                "setup-server",
+                "--server",
+                "dev2",
+                "--ssh-key",
+                "/tmp/k",
+                "--swarm-advertise",
+                "tailscale"
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["plan", "setup-server", "--server", "dev2"]).is_err());
+        assert!(
+            parse(&[
+                "plan",
+                "setup-server",
+                "--server",
+                "dev2",
+                "--ssh-key",
+                "/tmp/k",
+                "--swarm-advertise",
+                "public"
+            ])
+            .is_err()
+        );
         assert!(parse(&["compose", "diff", "docs", "--file", "/tmp/x.yaml"]).is_ok());
         assert!(parse(&["get", "logs", "core", "--tail", "-1"]).is_err());
     }

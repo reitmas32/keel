@@ -18,6 +18,10 @@ pub struct AuditEvent<'a> {
     /// Why a plan failed, without response bodies (they are never logged).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<&'a str>,
+    /// How a person approved it when it was not `keel apply --approve`
+    /// (`interactive_same_command`: `plan … --apply` at a terminal).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<&'a str>,
 }
 
 pub fn append(path: &Path, event: &AuditEvent<'_>) -> Result<()> {

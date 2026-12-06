@@ -143,6 +143,33 @@ pub enum PlannedAction {
     },
     /// A POST to a procedure listed in `security.raw_post_allowlist`.
     RawPost { procedure: String, body: Value },
+    /// Dokploy's «Setup Server» on a registered remote server, run by keel
+    /// over SSH as an admin with sudo. Only the script's sha256 is kept; the
+    /// sudo password is typed at apply time and never stored.
+    SetupServer {
+        /// `None` when the plan registers the server first.
+        server_id: Option<String>,
+        server_name: String,
+        /// The IP Dokploy has for the server.
+        host: String,
+        ssh_port: u16,
+        ssh_user: String,
+        /// Path of the private key; the key itself is never read by keel.
+        ssh_key: String,
+        /// The reviewed script; `None` when the server does not exist yet.
+        script_sha256: Option<String>,
+        script_lines: Option<usize>,
+        /// `DOCKER_VERSION=` of the reviewed script, shown in the plan.
+        #[serde(default)]
+        docker_version: Option<String>,
+        #[serde(default)]
+        swarm_advertise: Option<crate::dokploy::setup_server::SwarmAdvertise>,
+        /// `sshKey.create` + `server.create` before the setup.
+        #[serde(default)]
+        register: Option<crate::dokploy::setup_server::ServerRegistration>,
+        #[serde(default)]
+        warnings: Vec<String>,
+    },
 }
 
 impl PlannedAction {
@@ -163,9 +190,16 @@ impl PlannedAction {
             Self::MountCreate { .. } => WriteEndpoint::MountCreate,
             Self::ComposeCreate { .. } => WriteEndpoint::ComposeCreate,
             Self::RawPost { procedure, .. } => WriteEndpoint::Raw(procedure.clone()),
+            Self::SetupServer { .. } => WriteEndpoint::SetupServer,
         }
     }
     pub fn operation_name(&self) -> String {
+        if let Self::SetupServer {
+            register: Some(_), ..
+        } = self
+        {
+            return format!("server.create+{}", self.endpoint().path());
+        }
         match self.redeploy_after() {
             Some((kind, _)) => format!(
                 "{}+{}",
@@ -341,6 +375,61 @@ impl PlannedAction {
             }
             Self::RawPost { procedure, body } => {
                 json!({"procedure": procedure, "body": crate::dokploy::redact::redact(body.clone())})
+            }
+            Self::SetupServer {
+                server_id,
+                server_name,
+                host,
+                ssh_port,
+                ssh_user,
+                ssh_key,
+                script_sha256,
+                script_lines,
+                docker_version,
+                swarm_advertise,
+                register,
+                warnings,
+            } => {
+                let mut summary = json!({
+                    "server": server_name, "server_id": server_id, "host": host, "ssh_port": ssh_port,
+                    "ssh_user": ssh_user, "ssh_key": ssh_key,
+                    "swarm_advertise": swarm_advertise,
+                    "steps": crate::dokploy::setup_server::steps(*swarm_advertise, register.as_ref(), docker_version.as_deref()),
+                });
+                match register {
+                    Some(r) => {
+                        summary["dokploy_server"] = json!(format!(
+                            "SE DA DE ALTA: {server_name} no está en Dokploy; se crea con {}@{host}:{} y la llave {}",
+                            r.username, r.port, r.ssh_key_name
+                        ));
+                        summary["registration"] = json!({
+                            "username": r.username, "port": r.port, "ssh_key_name": r.ssh_key_name,
+                            "ssh_key_exists": r.ssh_key_exists, "deployer_key": r.deployer_key,
+                            "deployer_key_fingerprint": r.deployer_key_fingerprint
+                        });
+                        summary["script"] = json!(
+                            "se revisa al aplicar: el server aún no existe, así que Dokploy no puede dar su script antes; su sha256 y una copia quedan en la salida y en el directorio de estado"
+                        );
+                        summary["note"] = json!(
+                            "la llave privada de deployer y la contraseña de sudo se leen solo al aplicar y nunca se guardan"
+                        );
+                    }
+                    None => {
+                        summary["dokploy_server"] = json!(format!(
+                            "ya registrado ({}): no se toca",
+                            server_id.as_deref().unwrap_or_default()
+                        ));
+                        summary["script_sha256"] = json!(script_sha256);
+                        summary["script_lines"] = json!(script_lines);
+                        summary["note"] = json!(
+                            "la contraseña de sudo se pide oculta al aplicar y nunca se guarda; si el script de Dokploy cambia antes del apply, el apply se rechaza"
+                        );
+                    }
+                }
+                if !warnings.is_empty() {
+                    summary["warnings"] = json!(warnings);
+                }
+                summary
             }
         }
     }
@@ -672,10 +761,13 @@ pub fn request_body(plan: &Plan) -> Result<Value> {
             Ok(body)
         }
         PlannedAction::RawPost { body, .. } => Ok(body.clone()),
+        PlannedAction::SetupServer { .. } => {
+            bail!("setup-server no es una llamada a la API de Dokploy")
+        }
     }
 }
 
-pub fn audit_success(root: &Path, plan: &Plan) -> Result<()> {
+pub fn audit_success(root: &Path, plan: &Plan, approval: Option<&str>) -> Result<()> {
     audit::append(
         &root.join("audit.jsonl"),
         &audit::AuditEvent {
@@ -686,11 +778,12 @@ pub fn audit_success(root: &Path, plan: &Plan) -> Result<()> {
             plan_id: &plan.id.to_string(),
             outcome: "applied",
             error: None,
+            approval,
         },
     )
 }
 
-pub fn audit_failure(root: &Path, plan: &Plan, error: &str) -> Result<()> {
+pub fn audit_failure(root: &Path, plan: &Plan, error: &str, approval: Option<&str>) -> Result<()> {
     audit::append(
         &root.join("audit.jsonl"),
         &audit::AuditEvent {
@@ -701,6 +794,7 @@ pub fn audit_failure(root: &Path, plan: &Plan, error: &str) -> Result<()> {
             plan_id: &plan.id.to_string(),
             outcome: "failed",
             error: Some(error),
+            approval,
         },
     )
 }
