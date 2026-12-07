@@ -97,6 +97,14 @@ keel apply --plan <id> --approve <token>        # una persona revisó el plan
 3. Como root: rotación de logs en `/etc/docker/daemon.json` (json-file, 10m × 3) sin tocar lo demás, con backup `.bak-<fecha>` si cambia; grupo `dokploy-mgmt` y `/etc/dokploy`; el script de Dokploy (archivo temporal, stdin cerrado, se borra); `deployer` en el grupo `docker`. Con `--swarm-advertise tailscale`, si Swarm no está activo, `docker swarm init --advertise-addr <tailscale ip -4>`.
 4. `server.validate`: si algo sale en `false`, termina con error. Una copia del script queda en `<state-dir>/setup-server/` y el apply en `audit.jsonl`.
 
+`keel plan volume-copy --from <servicio> --from-volume <vol> --to <servicio> --to-volume <vol> --source-address <ip> [--port 39871] [--allow-running] [--timeout-minutes 60]` copia el contenido de un volumen Docker de un Compose a un volumen de otro, aunque corran en servers distintos (o en el host del panel), sin SSH: solo con la API de Dokploy. `<vol>` es la clave del `volumes:` de primer nivel de cada Compose; el volumen real es `<appName>_<vol>`, o su `name:` si lo tiene. `--source-address` es una IP del server origen que el destino alcanza (p. ej. la de Tailscale) y no tiene valor por defecto. El plan se rechaza si el origen tiene contenedores corriendo (detenlo antes con `keel plan stop`, o `--allow-running`). El apply:
+
+1. Genera una llave aleatoria de 32 bytes: nunca sale en la salida, el plan ni el audit log.
+2. Crea dos Composes raw temporales, `volcopy-<plan>-src` junto al origen y `volcopy-<plan>-dst` junto al destino (mismo entorno y server de cada uno), con la llave en su env. El origen monta el volumen en solo lectura y publica el puerto solo en `--source-address`; el destino crea el volumen si no existe y se niega si no está vacío.
+3. Despliega el origen, espera a que escuche y despliega el destino: un `tar` cifrado (`openssl aes-256-ctr`) pasa por `socat` en una sola conexión. Sigue a ambos con `compose.readLogs` hasta `--timeout-minutes`.
+4. Compara archivos, directorios, enlaces y bytes de ambos lados; si no coinciden, falla y deja el destino como está para revisarlo.
+5. Siempre detiene los dos temporales y vacía su env. Borrarlos queda a una persona en el panel.
+
 La configuración vive en `~/.keel/dokploy/` (`instances/<org>.env` con `DOKPLOY_URL` y `DOKPLOY_API_KEY`, permisos 600). Si ya usabas dokploy-agent, keel lee `~/.config/dokploy-agent` hasta que corras `keel config migrate`. Sin esa configuración, los comandos de versiones y deploys funcionan igual.
 
 Un servicio de Dokploy que es un scope de keel se despliega solo con keel: `keel plan deploy|redeploy` sobre él se rechaza (`keel_managed`) y un cambio de env no puede tocar su variable del tag. Así ningún deploy se salta el CI ni deja desactualizado `keel scopes` o `keel rollback`.
