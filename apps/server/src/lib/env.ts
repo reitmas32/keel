@@ -4,6 +4,9 @@ import { parseSecretKeys } from "./secrets";
 
 export const DB_ENGINES = ["sqlite", "postgres"] as const;
 
+/** A Postgres schema name keel can put in search_path without quoting: lowercase letters, digits and `_`. */
+export const POSTGRES_SCHEMA_NAME = /^[a-z_][a-z0-9_]{0,62}$/;
+
 /** Compose files pass unset variables as "", which should mean "use the default". */
 const optional = <T extends z.ZodType>(schema: T) => z.preprocess((v) => (v === "" ? undefined : v), schema);
 
@@ -50,6 +53,20 @@ const envSchema = z
           error: "debe ser una URL postgres://usuario:contraseña@host:5432/base (o postgresql://).",
         })
         .optional(),
+    ),
+    // Schema of keel's tables (and schema_migrations) with DB_ENGINE=postgres; created if missing. Empty: public.
+    POSTGRES_SCHEMA: optional(
+      z
+        .string()
+        .trim()
+        .regex(POSTGRES_SCHEMA_NAME, {
+          error: "debe ser un nombre de schema en minúsculas: letras, números y _ (máximo 63), p.ej. keel.",
+        })
+        .optional(),
+    ),
+    // With DB_ENGINE=postgres: at start, copy into Postgres the rows of the SQLite at KEEL_DB_PATH it lacks.
+    KEEL_MIGRATE_FROM_SQLITE: optional(
+      z.enum(["true", "false"], { error: "debe ser true o false (por defecto false)." }).default("false"),
     ),
     KEEL_CI_EXPIRY_MINUTES: z.coerce.number().int().positive().default(60),
     KEEL_DEPLOY_TIMEOUT_MINUTES: z.coerce.number().int().positive().default(15),
@@ -154,6 +171,13 @@ const envSchema = z
         code: "custom",
         path: ["POSTGRES_DSN"],
         message: "es obligatoria con DB_ENGINE=postgres, p.ej. postgres://keel:contraseña@postgres:5432/keel.",
+      });
+    }
+    if (env.KEEL_MIGRATE_FROM_SQLITE === "true" && env.DB_ENGINE !== "postgres") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["KEEL_MIGRATE_FROM_SQLITE"],
+        message: "solo sirve con DB_ENGINE=postgres: copia la base SQLite de KEEL_DB_PATH a Postgres al arrancar.",
       });
     }
   });

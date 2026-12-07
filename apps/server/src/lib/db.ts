@@ -23,11 +23,25 @@ export interface Db {
   close(): Promise<void>;
 }
 
-/** Opens the database the environment asks for and brings its schema up to date. */
-export async function openDb(env: Pick<Env, "DB_ENGINE" | "KEEL_DB_PATH" | "POSTGRES_DSN">): Promise<Db> {
+/**
+ * Opens the database the environment asks for and brings its schema up to date. With KEEL_MIGRATE_FROM_SQLITE it
+ * also copies into Postgres what the SQLite at KEEL_DB_PATH has and Postgres lacks, before anything uses it.
+ */
+export async function openDb(
+  env: Pick<Env, "DB_ENGINE" | "KEEL_DB_PATH" | "POSTGRES_DSN"> &
+    Partial<Pick<Env, "POSTGRES_SCHEMA" | "KEEL_MIGRATE_FROM_SQLITE">>,
+): Promise<Db> {
   if (env.DB_ENGINE === "postgres") {
     const { openPostgresDb } = await import("./db-postgres");
-    return openPostgresDb(env.POSTGRES_DSN as string);
+    const db = await openPostgresDb(env.POSTGRES_DSN as string, { schema: env.POSTGRES_SCHEMA });
+    if (env.KEEL_MIGRATE_FROM_SQLITE === "true") {
+      const { migrateFromSqliteOnStart } = await import("./sqlite-migration");
+      await migrateFromSqliteOnStart(db, env.KEEL_DB_PATH).catch(async (error) => {
+        await db.close().catch(() => {});
+        throw error;
+      });
+    }
+    return db;
   }
   const { openSqliteDb } = await import("./db-sqlite");
   return openSqliteDb(env.KEEL_DB_PATH);

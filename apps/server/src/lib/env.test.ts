@@ -59,4 +59,30 @@ describe("loadEnv", () => {
     expect(() => loadEnv({ ...base, POSTGRES_DSN: "mysql://u:secreta@h/keel" })).not.toThrow(/secreta/);
     expect(() => loadEnv({ ...base, DB_ENGINE: "mysql" })).toThrow(/DB_ENGINE: debe ser sqlite o postgres/);
   });
+
+  it("accepts a lowercase POSTGRES_SCHEMA and treats an empty one as public", () => {
+    const pgEnv = { ...base, DB_ENGINE: "postgres", POSTGRES_DSN: "postgres://keel:k@h:5432/keel" };
+    expect(loadEnv(pgEnv).POSTGRES_SCHEMA).toBeUndefined();
+    expect(loadEnv({ ...pgEnv, POSTGRES_SCHEMA: "" }).POSTGRES_SCHEMA).toBeUndefined();
+    expect(loadEnv({ ...pgEnv, POSTGRES_SCHEMA: " keel_prod " }).POSTGRES_SCHEMA).toBe("keel_prod");
+    for (const bad of ["Keel", "keel-prod", "1keel", "keel;drop", "public.keel", "a".repeat(64)]) {
+      expect(() => loadEnv({ ...pgEnv, POSTGRES_SCHEMA: bad })).toThrow(
+        /POSTGRES_SCHEMA: debe ser un nombre de schema/,
+      );
+    }
+  });
+
+  it("allows KEEL_MIGRATE_FROM_SQLITE only with DB_ENGINE=postgres", () => {
+    const pgEnv = { ...base, DB_ENGINE: "postgres", POSTGRES_DSN: "postgres://keel:k@h:5432/keel" };
+    expect(loadEnv(base).KEEL_MIGRATE_FROM_SQLITE).toBe("false");
+    expect(loadEnv({ ...base, KEEL_MIGRATE_FROM_SQLITE: "" }).KEEL_MIGRATE_FROM_SQLITE).toBe("false");
+    expect(loadEnv({ ...base, KEEL_MIGRATE_FROM_SQLITE: "false" }).KEEL_MIGRATE_FROM_SQLITE).toBe("false");
+    expect(loadEnv({ ...pgEnv, KEEL_MIGRATE_FROM_SQLITE: "true" }).KEEL_MIGRATE_FROM_SQLITE).toBe("true");
+    expect(() => loadEnv({ ...base, KEEL_MIGRATE_FROM_SQLITE: "true" })).toThrow(
+      /KEEL_MIGRATE_FROM_SQLITE: solo sirve con DB_ENGINE=postgres/,
+    );
+    expect(() => loadEnv({ ...pgEnv, KEEL_MIGRATE_FROM_SQLITE: "yes" })).toThrow(
+      /KEEL_MIGRATE_FROM_SQLITE: debe ser true o false/,
+    );
+  });
 });

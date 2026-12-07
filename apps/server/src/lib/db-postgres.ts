@@ -1,5 +1,6 @@
 import pg from "pg";
 import type { Db, Row, SqlValue } from "./db";
+import { POSTGRES_SCHEMA_NAME } from "./env";
 import { logger } from "./log";
 import { applyPostgresMigrations } from "./postgres-schema.mjs";
 
@@ -77,9 +78,14 @@ export class PostgresDb extends PostgresConnection {
     super(pool);
   }
 
-  /** Wraps the pool and applies pending migrations before anything else can query it. */
-  static async open(pool: PgPoolLike): Promise<PostgresDb> {
+  /**
+   * Wraps the pool and applies pending migrations before anything else can query it. With `schema`, creates that
+   * schema first if it is missing; the pool's connections must already have it as their search_path (see
+   * `postgresPoolConfig`), so the migrations, `schema_migrations` and every query land in it.
+   */
+  static async open(pool: PgPoolLike, { schema }: { schema?: string } = {}): Promise<PostgresDb> {
     const db = new PostgresDb(pool);
+    if (schema) await ensureSchema(pool, schema);
     await db.transaction((tx) =>
       applyPostgresMigrations(async (sql, params) => ({ rows: await tx.all(sql, params as SqlValue[]) })),
     );
@@ -113,14 +119,40 @@ export class PostgresDb extends PostgresConnection {
   }
 }
 
-/** Connects to `dsn` (postgres://user:pass@host:5432/db) and migrates the schema. */
-export async function openPostgresDb(dsn: string): Promise<PostgresDb> {
-  const pool = new pg.Pool({ connectionString: dsn, max: 10 });
+/**
+ * Creates `schema` unless it exists. Checked first because CREATE SCHEMA IF NOT EXISTS still needs the CREATE
+ * privilege on the database, which a role given an existing schema may lack.
+ */
+async function ensureSchema(pool: PgClientLike, schema: string): Promise<void> {
+  if (!POSTGRES_SCHEMA_NAME.test(schema)) throw new Error(`POSTGRES_SCHEMA inválido: ${schema}`);
+  const { rows } = await pool.query("SELECT 1 FROM pg_namespace WHERE nspname = $1", [schema]);
+  if (rows.length === 0) await pool.query(`CREATE SCHEMA IF NOT EXISTS ${schema}`);
+}
+
+/**
+ * node-postgres settings for keel's pool. With `schema`, every connection starts with it as its search_path (a
+ * startup parameter, so it holds before the first query and after a reconnect). Only that schema: keel's tables and
+ * `schema_migrations` never fall back to public.
+ */
+export function postgresPoolConfig(dsn: string, schema?: string): pg.PoolConfig {
+  if (schema !== undefined && !POSTGRES_SCHEMA_NAME.test(schema))
+    throw new Error(`POSTGRES_SCHEMA inválido: ${schema}`);
+  return { connectionString: dsn, max: 10, ...(schema && { options: `-c search_path=${schema}` }) };
+}
+
+/** Connects to `dsn` (postgres://user:pass@host:5432/db) and migrates the schema, in `schema` when given. */
+export async function openPostgresDb(dsn: string, { schema }: { schema?: string } = {}): Promise<PostgresDb> {
+  const pool = new pg.Pool(postgresPoolConfig(dsn, schema));
   // An idle connection dropped by the server must not crash the process; the pool replaces it.
   pool.on("error", (error) => logger.error("conexión a Postgres perdida", { error: error.message }));
-  return PostgresDb.open({
+  const like: PgPoolLike = {
     query: (text, values) => pool.query(text, values),
     connect: () => pool.connect(),
     end: () => pool.end(),
+  };
+  // A failed start (unreachable server, migration error) must not leave the pool's connections open.
+  return PostgresDb.open(like, { schema }).catch(async (error) => {
+    await pool.end().catch(() => {});
+    throw error;
   });
 }
