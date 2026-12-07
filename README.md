@@ -222,6 +222,8 @@ services:
       # descomenta estas dos líneas y define POSTGRES_DSN en el Environment.
       # DB_ENGINE: postgres
       # POSTGRES_DSN: ${POSTGRES_DSN:?DSN de Postgres, p.ej. postgres://keel:contraseña@postgres:5432/keel}
+      # POSTGRES_SCHEMA: ${POSTGRES_SCHEMA:-}
+      # KEEL_MIGRATE_FROM_SQLITE: ${KEEL_MIGRATE_FROM_SQLITE:-false}
     volumes:
       - keel-data:/data
     expose:
@@ -257,6 +259,8 @@ KEEL_ADMIN_PASSWORD=<contraseña larga y aleatoria>
 | `KEEL_DB_PATH`                | no (`/data/keel.db`) | Ruta de la base SQLite dentro del contenedor                 |
 | `DB_ENGINE`                   | no (`sqlite`)        | `sqlite` o `postgres`                                        |
 | `POSTGRES_DSN`                | con `postgres`       | `postgres://usuario:contraseña@host:5432/base`               |
+| `POSTGRES_SCHEMA`             | no (`public`)        | Schema de Postgres de las tablas de keel; se crea si falta (minúsculas, números y `_`) |
+| `KEEL_MIGRATE_FROM_SQLITE`    | no (`false`)         | `true` con `postgres`: al arrancar copia a Postgres lo que falta de la base SQLite de `KEEL_DB_PATH` ([ver](#usar-postgres-en-lugar-de-sqlite)) |
 | `KEEL_API_AUTH`               | no (`optional`)      | `required`: toda la API (salvo `/health` y `/ci-result`) pide token |
 | `KEEL_ANONYMOUS_ROLE`         | no (`deployer`)      | Rol de las llamadas sin token: `none`, `viewer`, `publisher` o `deployer` |
 | `KEEL_SECRETS_KEY`            | para bases de datos  | Llave AES-256-GCM (32 bytes en base64) que cifra las credenciales de [bases de datos](#bases-de-datos) |
@@ -291,7 +295,24 @@ Debe devolver `{"ok":true}`. El admin queda en `https://keel.konectus.com/` (la 
 
 Con `DB_ENGINE=postgres` y `POSTGRES_DSN`, keel guarda todo en Postgres (probado con la 17) y al arrancar crea o migra sus tablas (registradas en `schema_migrations`). Con Postgres puedes correr **varias réplicas** de keel: los cambios de estado de un deploy son atómicos y solo una réplica lo ejecuta en Dokploy. Con SQLite, una sola réplica.
 
-Para pasar una instancia existente de SQLite a Postgres, una sola vez:
+Con `POSTGRES_SCHEMA=keel` (por ejemplo) las tablas de keel y `schema_migrations` van en ese schema en lugar de `public`: keel lo crea si no existe (necesita permiso `CREATE` en la base; si el schema ya existe basta con ser su dueño) y cada conexión lo usa como `search_path`. Así varias instancias pueden compartir una base, cada una en su schema. Al ser una opción de arranque de la conexión, no sirve detrás de PgBouncer en modo transaction.
+
+#### Pasar de SQLite a Postgres al arrancar
+
+La forma más simple de mover una instancia que ya corre con SQLite: keel copia su propia base al arrancar.
+
+1. En el Environment define `DB_ENGINE=postgres`, `POSTGRES_DSN`, `POSTGRES_SCHEMA` si quieres uno, y `KEEL_MIGRATE_FROM_SQLITE=true`. Deja el volumen `/data`: de ahí lee la base (`KEEL_DB_PATH`).
+2. Redespliega. Al arrancar, antes de atender nada, keel migra Postgres y copia en una transacción cada fila de SQLite que Postgres no tiene (por llave primaria). Lo que ya está en Postgres no se sobrescribe ni se borra, así que volver a arrancar con la bandera no inserta nada. Los logs dicen, por tabla, cuántas filas leyó, insertó y saltó (`sqlite_migration.table`) y el total (`sqlite_migration.finished`).
+   - Si el archivo SQLite no existe, keel avisa (`sqlite_migration.source_missing`) y sigue con Postgres.
+   - Si algo falla (p.ej. Postgres tiene otra app con el mismo repo bajo otro id), no se copia nada y keel se detiene con el error; el orquestador lo reinicia y reintenta.
+   - El admin de arranque (`admin@localhost`) que crean las migraciones de Postgres se reemplaza por el de SQLite (con su fecha y su último login) solo si nadie ha entrado con él en Postgres; si ya se usó, se queda el de Postgres.
+3. Cuando veas `sqlite_migration.finished`, quita `KEEL_MIGRATE_FROM_SQLITE` y redespliega. La base SQLite queda intacta en el volumen como respaldo.
+
+Con varias réplicas, la copia de una espera a la de otra (comparten el lock de las migraciones); aun así, haz la migración con una sola réplica.
+
+#### Copia manual con el script
+
+Para pasar una instancia existente de SQLite a Postgres, una sola vez, desde fuera del contenedor:
 
 1. Detén keel y copia la carpeta de la base fuera del volumen, con sus archivos `-wal` si los hay (p.ej. `docker cp <contenedor>:/data ./keel-data`).
 2. Desde un clon de este repo, con `pnpm install` hecho:

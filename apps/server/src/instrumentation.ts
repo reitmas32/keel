@@ -6,7 +6,13 @@ export async function register() {
     const { getContext, startWorker } = await import("./lib/context");
     // Open the database at boot so a bad config or an unreachable Postgres shows up in the logs right away.
     const { errorFields, logger } = await import("./lib/log");
-    getContext().catch((error) => logger.error("no se pudo abrir la base de datos", errorFields(error)));
+    getContext().catch((error) => {
+      logger.error("no se pudo abrir la base de datos", errorFields(error));
+      // KEEL_MIGRATE_FROM_SQLITE failed (and rolled back): stop rather than serve a Postgres without the copied data.
+      // The orchestrator restarts keel, which retries the copy; fix the cause or remove the flag. By name: Next may
+      // bundle the class twice (instrumentation and routes share the context through globalThis).
+      if (error instanceof Error && error.name === "SqliteMigrationError") process.exit(1);
+    });
     startWorker();
   }
 }

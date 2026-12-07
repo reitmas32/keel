@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { PGlite } from "@electric-sql/pglite";
 import pg from "pg";
 import type { Row } from "./db";
-import { type PgClientLike, type PgPoolLike, PostgresDb } from "./db-postgres";
+import { openPostgresDb, type PgClientLike, type PgPoolLike, PostgresDb } from "./db-postgres";
 
 /** FIFO lock: PGlite is one connection, so a transaction must have it to itself until COMMIT. */
 class Mutex {
@@ -125,4 +125,42 @@ export async function openPostgresTestDb(): Promise<{ db: PostgresDb; replica: (
     await drop.end();
   });
   return { db: await open(), replica: open };
+}
+
+/**
+ * keel opened the way POSTGRES_SCHEMA opens it: `schema` doesn't exist yet and keel creates it. On a real server
+ * (TEST_POSTGRES_DSN) through openPostgresDb, so the pool's search_path startup option is what's tested; on PGlite,
+ * whose single connection can't take startup options, the pool sets that search_path itself. `inspect` runs SQL
+ * outside keel's pool, to look at where things landed.
+ */
+export async function openPostgresSchemaTestDb(
+  schema: string,
+): Promise<{ db: PostgresDb; inspect: (sql: string, values?: unknown[]) => Promise<Row[]> }> {
+  const dsn = process.env.TEST_POSTGRES_DSN;
+  if (!dsn) {
+    const pglite = await sharedPglite();
+    const db = await PostgresDb.open(new PglitePool(pglite, schema), { schema });
+    cleanups.push(async () => {
+      await pglite.db.exec(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    });
+    const inspect = async (sql: string, values?: unknown[]) => {
+      const release = await pglite.mutex.acquire();
+      try {
+        return (await pglite.db.query<Row>(sql, values)).rows;
+      } finally {
+        release();
+      }
+    };
+    return { db, inspect };
+  }
+
+  const db = await openPostgresDb(dsn, { schema });
+  const admin = new pg.Client({ connectionString: dsn });
+  await admin.connect();
+  cleanups.push(async () => {
+    await db.close();
+    await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    await admin.end();
+  });
+  return { db, inspect: async (sql, values) => (await admin.query(sql, values)).rows };
 }
