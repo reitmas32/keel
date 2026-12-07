@@ -945,7 +945,9 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
             print_json(&extra::prune_plans(&state()?, all)?)
         }
-        Command::Plan { command } => dk::create_plan(&config()?, &state()?, command).await,
+        Command::Plan { command } => {
+            dk::create_plan(&config()?, &state()?, command, ctx.json).await
+        }
         Command::Apply(args) => dk::apply(&config()?, &state()?, args).await,
         Command::Backup {
             command: BackupCommand::Compose(args),

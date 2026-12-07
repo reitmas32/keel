@@ -656,6 +656,176 @@ async fn setup_server_plans_and_refuses_a_changed_script() {
 }
 
 #[tokio::test]
+async fn setup_server_registers_a_server_dokploy_does_not_have() {
+    let keel = fake_keel().await;
+    let dokploy = MockServer::start().await;
+    mount_setup_script(&dokploy, "#!/bin/bash\ninstall docker\n").await;
+    Mock::given(method("GET"))
+        .and(path("/api/sshKey.all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&dokploy)
+        .await;
+    let w = world(&keel.uri());
+    w.dokploy(&dokploy.uri());
+    let ops_key = w.outside.join("id_ops");
+    std::fs::write(&ops_key, "not a real key").unwrap();
+    let deployer = w.outside.join("id_deployer");
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "deployer@dev3", "-f"])
+        .arg(&deployer)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let private = std::fs::read_to_string(&deployer).unwrap();
+    let body: String = private.lines().nth(1).unwrap().to_owned();
+    let (ops_key, deployer) = (ops_key.to_str().unwrap(), deployer.to_str().unwrap());
+
+    // Creating needs --host.
+    let out = w.keel(
+        &w.outside,
+        &[
+            "plan",
+            "setup-server",
+            "--server",
+            "dev3",
+            "--ssh-key",
+            ops_key,
+            "--deployer-key",
+            deployer,
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(32),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let out = w.keel(
+        &w.outside,
+        &[
+            "plan",
+            "setup-server",
+            "--server",
+            "dev3",
+            "--host",
+            "100.64.0.9",
+            "--ssh-key",
+            ops_key,
+            "--deployer-key",
+            deployer,
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let plan = json_of(&out);
+    assert_eq!(plan["operation"], "server.create+server.setup (ssh)");
+    let changes = &plan["changes"];
+    assert!(
+        changes["dokploy_server"]
+            .as_str()
+            .unwrap()
+            .starts_with("SE DA DE ALTA")
+    );
+    assert_eq!(changes["registration"]["ssh_key_name"], "dev3-deploy");
+    assert_eq!(changes["registration"]["username"], "deployer");
+    assert!(
+        changes["registration"]["deployer_key_fingerprint"]
+            .as_str()
+            .unwrap()
+            .starts_with("SHA256:")
+    );
+    // The private key is in neither the output nor the stored plan.
+    let id = plan["plan_id"].as_str().unwrap();
+    let stored = std::fs::read_to_string(w.state.join("plans").join(format!("{id}.json"))).unwrap();
+    for text in [out.stdout.as_slice(), stored.as_bytes()] {
+        let text = String::from_utf8_lossy(text);
+        assert!(!text.contains("PRIVATE KEY") && !text.contains(&body));
+    }
+
+    // --apply needs a person at a terminal: refused here (no TTY), before any plan.
+    let before = json_of(&w.keel(&w.outside, &["plan", "list"]))["plans"]
+        .as_array()
+        .unwrap()
+        .len();
+    let out = w.keel(
+        &w.outside,
+        &[
+            "plan",
+            "setup-server",
+            "--server",
+            "dev2",
+            "--ssh-key",
+            ops_key,
+            "--apply",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(21),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(json_of(&out)["error"]["kind"], "terminal_approval_required");
+    let after = json_of(&w.keel(&w.outside, &["plan", "list"]))["plans"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(before, after);
+    let out = w.keel(
+        &w.outside,
+        &[
+            "plan",
+            "setup-server",
+            "--server",
+            "dev2",
+            "--ssh-key",
+            ops_key,
+            "--apply",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(21));
+
+    // An existing server ignores --deployer-key, with a warning.
+    let out = w.keel(
+        &w.outside,
+        &[
+            "plan",
+            "setup-server",
+            "--server",
+            "dev2",
+            "--ssh-key",
+            ops_key,
+            "--deployer-key",
+            deployer,
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let plan = json_of(&out);
+    assert_eq!(plan["operation"], "server.setup (ssh)");
+    assert!(
+        plan["changes"]["dokploy_server"]
+            .as_str()
+            .unwrap()
+            .starts_with("ya registrado")
+    );
+    assert!(
+        plan["changes"]["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("--deployer-key")
+    );
+}
+
+#[tokio::test]
 async fn dokploy_needs_a_config_but_keel_commands_do_not() {
     let keel = fake_keel().await;
     let w = world(&keel.uri());
