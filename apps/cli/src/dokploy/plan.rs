@@ -160,6 +160,20 @@ pub enum PlannedAction {
         #[serde(default)]
         swarm_advertise: Option<crate::dokploy::setup_server::SwarmAdvertise>,
     },
+    /// Copies a Docker volume of one Compose into a volume of another (maybe
+    /// on another server) through two temporary raw Composes. The transfer
+    /// key is made at apply time and never stored.
+    VolumeCopy {
+        source: Box<crate::dokploy::volume_copy::VolumeEnd>,
+        destination: Box<crate::dokploy::volume_copy::VolumeEnd>,
+        /// IP of the source server the destination server reaches.
+        source_address: String,
+        port: u16,
+        allow_running: bool,
+        timeout_minutes: u32,
+        #[serde(default)]
+        warnings: Vec<String>,
+    },
 }
 
 impl PlannedAction {
@@ -181,6 +195,7 @@ impl PlannedAction {
             Self::ComposeCreate { .. } => WriteEndpoint::ComposeCreate,
             Self::RawPost { procedure, .. } => WriteEndpoint::Raw(procedure.clone()),
             Self::SetupServer { .. } => WriteEndpoint::SetupServer,
+            Self::VolumeCopy { .. } => WriteEndpoint::VolumeCopy,
         }
     }
     pub fn operation_name(&self) -> String {
@@ -378,6 +393,23 @@ impl PlannedAction {
                 "steps": crate::dokploy::setup_server::steps(*swarm_advertise),
                 "note": "la contraseña de sudo se pide oculta al aplicar y nunca se guarda; si el script de Dokploy cambia antes del apply, el apply se rechaza"
             }),
+            Self::VolumeCopy {
+                source,
+                destination,
+                source_address,
+                port,
+                allow_running,
+                timeout_minutes,
+                warnings,
+            } => crate::dokploy::volume_copy::safe_summary(
+                source,
+                destination,
+                source_address,
+                *port,
+                *allow_running,
+                *timeout_minutes,
+                warnings,
+            ),
         }
     }
 }
@@ -404,9 +436,20 @@ impl Plan {
         action: PlannedAction,
         ttl_seconds: u64,
     ) -> Result<Self> {
+        Self::with_id(Uuid::new_v4(), organization, instance, action, ttl_seconds)
+    }
+
+    /// A plan whose id was chosen before its action (volume-copy names its
+    /// temporary Composes after it).
+    pub fn with_id(
+        id: Uuid,
+        organization: String,
+        instance: String,
+        action: PlannedAction,
+        ttl_seconds: u64,
+    ) -> Result<Self> {
         let created_at = Utc::now();
         let expires_at = created_at + Duration::seconds(ttl_seconds.try_into()?);
-        let id = Uuid::new_v4();
         let digest = digest_fields(
             1,
             id,
@@ -710,6 +753,9 @@ pub fn request_body(plan: &Plan) -> Result<Value> {
         PlannedAction::RawPost { body, .. } => Ok(body.clone()),
         PlannedAction::SetupServer { .. } => {
             bail!("setup-server no es una llamada a la API de Dokploy")
+        }
+        PlannedAction::VolumeCopy { .. } => {
+            bail!("volume-copy son varias llamadas orquestadas, no una sola")
         }
     }
 }

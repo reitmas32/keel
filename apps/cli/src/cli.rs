@@ -1365,6 +1365,27 @@ mod tests {
             ])
             .is_err()
         );
+        let volume_copy = [
+            "plan",
+            "volume-copy",
+            "--from",
+            "ops/production/loki",
+            "--from-volume",
+            "loki-data",
+            "--to",
+            "master/production/loki",
+            "--to-volume",
+            "loki-data",
+            "--source-address",
+            "100.82.86.47",
+        ];
+        assert!(parse(&volume_copy).is_ok());
+        assert!(
+            parse(&[&volume_copy[..], &["--port", "40000", "--allow-running"]].concat()).is_ok()
+        );
+        // No default address: the data must not go over a public IP by accident.
+        assert!(parse(&volume_copy[..10]).is_err());
+        assert!(parse(&[&volume_copy[..], &["--port", "70000"]].concat()).is_err());
         assert!(parse(&["compose", "diff", "docs", "--file", "/tmp/x.yaml"]).is_ok());
         assert!(parse(&["get", "logs", "core", "--tail", "-1"]).is_err());
     }

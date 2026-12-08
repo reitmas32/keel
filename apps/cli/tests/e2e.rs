@@ -655,6 +655,237 @@ async fn setup_server_plans_and_refuses_a_changed_script() {
     assert_eq!(json_of(&shown)["status"], "pending");
 }
 
+/// Answers `compose.create` of volume-copy with an id per temporary Compose.
+struct TemporaryComposes;
+impl wiremock::Respond for TemporaryComposes {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let role = if body["name"].as_str().unwrap().ends_with("-src") {
+            "src"
+        } else {
+            "dst"
+        };
+        ResponseTemplate::new(200).set_body_json(
+            json!({"composeId": format!("t-{role}"), "appName": format!("tmp-{role}")}),
+        )
+    }
+}
+
+async fn volume_copy_dokploy() -> MockServer {
+    let dokploy = MockServer::start().await;
+    let get = |route: &str| Mock::given(method("GET")).and(path(format!("/api/{route}")));
+    get("project.all")
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"projectId": "p1", "name": "ops", "environments": [{"environmentId": "e-ops", "name": "production",
+              "compose": [{"composeId": "c-src", "name": "loki", "appName": "ops-loki-aaa", "composeStatus": "done", "serverId": "srv-ops"}]}]},
+            {"projectId": "p2", "name": "mon", "environments": [{"environmentId": "e-mon", "name": "production",
+              "compose": [{"composeId": "c-dst", "name": "loki", "appName": "mon-loki-bbb", "composeStatus": "idle"}]}]}
+        ])))
+        .mount(&dokploy)
+        .await;
+    get("server.all")
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"serverId": "srv-ops", "name": "OPS"}])),
+        )
+        .mount(&dokploy)
+        .await;
+    let file = "services:\n  loki:\n    image: grafana/loki\n    volumes: [\"loki-data:/loki\"]\nvolumes:\n  loki-data: {}\n";
+    for (id, app, env, server) in [
+        ("c-src", "ops-loki-aaa", "e-ops", json!("srv-ops")),
+        ("c-dst", "mon-loki-bbb", "e-mon", Value::Null),
+        ("t-src", "tmp-src", "e-ops", json!("srv-ops")),
+        ("t-dst", "tmp-dst", "e-mon", Value::Null),
+    ] {
+        get("compose.one")
+            .and(query_param("composeId", id))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "composeId": id, "name": id, "appName": app, "composeStatus": "done",
+                "environmentId": env, "serverId": server, "composeFile": file, "sourceType": "raw"
+            })))
+            .mount(&dokploy)
+            .await;
+    }
+    // The source runs at the first plan, then it is stopped.
+    get("docker.getContainersByAppNameMatch")
+        .and(query_param("appName", "ops-loki-aaa"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!([{"containerId": "a1", "name": "ops-loki-aaa-loki-1", "state": "running"}]),
+        ))
+        .up_to_n_times(1)
+        .mount(&dokploy)
+        .await;
+    for (app, state) in [
+        ("ops-loki-aaa", "exited"),
+        ("tmp-src", "running"),
+        ("tmp-dst", "running"),
+    ] {
+        get("docker.getContainersByAppNameMatch")
+            .and(query_param("appName", app))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!([{"containerId": format!("{app}-id"), "name": format!("{app}-copy-1"), "state": state}]),
+            ))
+            .mount(&dokploy)
+            .await;
+    }
+    get("docker.getContainersByAppNameMatch")
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&dokploy)
+        .await;
+    for (id, log) in [
+        (
+            "t-src",
+            "2026-12-07T10:00:00.000000000Z fetch https://dl-cdn.alpinelinux.org/x\nKEEL_VOLCOPY stats files=3 dirs=2 links=0 bytes=42\nKEEL_VOLCOPY listening port=39871\nKEEL_VOLCOPY done\n",
+        ),
+        (
+            "t-dst",
+            "KEEL_VOLCOPY retry 1\nKEEL_VOLCOPY stats files=3 dirs=2 links=0 bytes=42\nKEEL_VOLCOPY done\n",
+        ),
+    ] {
+        get("compose.readLogs")
+            .and(query_param("composeId", id))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(log)))
+            .mount(&dokploy)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/api/compose.create"))
+        .respond_with(TemporaryComposes)
+        .mount(&dokploy)
+        .await;
+    for route in ["compose.update", "compose.deploy", "compose.stop"] {
+        Mock::given(method("POST"))
+            .and(path(format!("/api/{route}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(true)))
+            .mount(&dokploy)
+            .await;
+    }
+    dokploy
+}
+
+fn files_containing(dir: &Path, needle: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(files_containing(&path, needle));
+        } else if std::fs::read_to_string(&path).is_ok_and(|text| text.contains(needle)) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn volume_copy_moves_a_volume_through_temporary_composes() {
+    let dokploy = volume_copy_dokploy().await;
+    let keel = fake_keel().await;
+    let w = world(&keel.uri());
+    w.dokploy(&dokploy.uri());
+    let plan_args = [
+        "plan",
+        "volume-copy",
+        "--from",
+        "ops/production/loki",
+        "--from-volume",
+        "loki-data",
+        "--to",
+        "mon/production/loki",
+        "--to-volume",
+        "loki-data",
+        "--source-address",
+        "100.82.86.47",
+        "--json",
+    ];
+
+    // A running source is refused at plan time.
+    let out = w.keel(&w.outside, &plan_args);
+    assert_eq!(out.status.code(), Some(20), "{}", stdout_of(&out));
+    assert_eq!(
+        json_of(&out)["error"]["details"]["running"],
+        json!(["ops-loki-aaa-loki-1"])
+    );
+
+    let out = w.keel(&w.outside, &plan_args);
+    assert!(out.status.success(), "{}", stdout_of(&out));
+    let plan = json_of(&out);
+    assert_eq!(plan["operation"], "volume.copy (composes temporales)");
+    let changes = &plan["changes"];
+    assert_eq!(changes["from"]["server"], "OPS");
+    assert_eq!(changes["from"]["docker_volume"], "ops-loki-aaa_loki-data");
+    assert_eq!(changes["to"]["server"], "panel (host de Dokploy)");
+    assert_eq!(changes["to"]["docker_volume"], "mon-loki-bbb_loki-data");
+    assert_eq!(changes["source_address"], "100.82.86.47:39871");
+    let id = plan["plan_id"].as_str().unwrap().to_owned();
+    let short = id.replace('-', "")[..8].to_owned();
+    assert_eq!(
+        changes["temporary_composes"],
+        json!([
+            format!("volcopy-{short}-src"),
+            format!("volcopy-{short}-dst")
+        ])
+    );
+
+    let token = plan["approval_token_sha256"].as_str().unwrap().to_owned();
+    let applied = w.keel(
+        &w.outside,
+        &["apply", "--plan", &id, "--approve", &token, "--json"],
+    );
+    assert!(applied.status.success(), "{}", stdout_of(&applied));
+    let result = json_of(&applied);
+    assert_eq!(result["verified"]["match"], true);
+    assert_eq!(result["verified"]["destination"]["bytes"], 42);
+    assert_eq!(result["cleanup"][0]["stopped"], true);
+    assert_eq!(result["cleanup"][1]["env_cleared"], true);
+
+    let requests = dokploy.received_requests().await.unwrap();
+    let bodies = |route: &str| -> Vec<Value> {
+        requests
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == format!("/api/{route}"))
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect()
+    };
+    let created = bodies("compose.create");
+    assert_eq!(created.len(), 2);
+    assert_eq!(created[0]["serverId"], "srv-ops");
+    assert_eq!(created[0]["environmentId"], "e-ops");
+    assert!(created[1].get("serverId").is_none());
+    assert!(
+        created[0]["composeFile"]
+            .as_str()
+            .unwrap()
+            .contains("100.82.86.47:39871:39871")
+    );
+    let updates = bodies("compose.update");
+    let key = updates[0]["env"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("KEEL_VOLCOPY_KEY=")
+        .unwrap()
+        .to_owned();
+    assert_eq!(key.len(), 64);
+    assert_eq!(updates[1]["env"], format!("KEEL_VOLCOPY_KEY={key}"));
+    // Both temporaries are stopped and their env emptied at the end.
+    assert_eq!(bodies("compose.stop").len(), 2);
+    assert_eq!(updates.iter().filter(|u| u["env"] == "").count(), 2);
+    let deploys: Vec<String> = bodies("compose.deploy")
+        .iter()
+        .map(|b| b["composeId"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(deploys, ["t-src", "t-dst"]);
+    // The key never reaches the output, the plan files or the audit log.
+    assert!(!stdout_of(&applied).contains(&key));
+    for created in &created {
+        assert!(!created["composeFile"].as_str().unwrap().contains(&key));
+    }
+    assert!(files_containing(&w.state, &key).is_empty());
+    assert!(files_containing(&w.home, &key).is_empty());
+    // Applied once.
+    let again = w.keel(&w.outside, &["apply", "--plan", &id, "--approve", &token]);
+    assert!(!again.status.success());
+}
+
 #[tokio::test]
 async fn dokploy_needs_a_config_but_keel_commands_do_not() {
     let keel = fake_keel().await;

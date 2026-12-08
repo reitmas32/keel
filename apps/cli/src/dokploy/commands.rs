@@ -250,6 +250,42 @@ pub enum PlanCommand {
         after_help = "Ejemplo:\n  keel plan setup-server --server dev2 --ssh-key ~/.ssh/dev2 --swarm-advertise tailscale\n  keel apply --plan <id> --approve <token>\n\nEntra como --ssh-user (opsadmin) solo con la llave; la contraseña de sudo se pide oculta al\naplicar y viaja por el stdin de sudo -S, nunca en argv, el plan ni el audit log. Una llave de\nhost que no está en ~/.ssh/known_hosts se muestra y hay que aceptarla. El apply se rechaza si el\nscript de Dokploy cambió desde el plan, y sale con error si server.validate trae algo en false."
     )]
     SetupServer(SetupServerArgs),
+    /// Copia el contenido de un volumen Docker de un Compose a un volumen de otro, aunque estén
+    /// en servers distintos, con dos Composes temporales (sin SSH).
+    #[command(
+        after_help = "Ejemplo:\n  keel plan stop ops/production/loki   # y su apply: el origen debe estar detenido\n  keel plan volume-copy --from ops/production/loki --from-volume loki-data \\\n    --to monitoring/production/loki --to-volume loki-data --source-address 100.82.86.47\n  keel apply --plan <id> --approve <token>\n\nEl apply crea volcopy-<plan>-src junto al origen (mismo entorno y server) y volcopy-<plan>-dst\njunto al destino. El origen publica el puerto solo en --source-address y manda un tar cifrado\n(aes-256-ctr, llave aleatoria generada al aplicar: nunca se imprime ni queda en el plan, y solo\nvive en el env de los temporales hasta que se vacía al final) a una sola conexión; el destino se niega si su volumen no está vacío, lo recibe y cuenta archivos y bytes.\nkeel compara ambas cuentas, detiene los dos temporales y vacía su env. Borrarlos queda a una\npersona en el panel. El volumen destino se crea si no existe."
+    )]
+    VolumeCopy(VolumeCopyArgs),
+}
+#[derive(Args)]
+pub struct VolumeCopyArgs {
+    #[command(flatten)]
+    target: Target,
+    /// Compose origen: `nombre`, `entorno/nombre` o `proyecto/entorno/nombre`.
+    #[arg(long, value_name = "SERVICIO")]
+    from: String,
+    /// Volumen del origen, como se llama en el `volumes:` de primer nivel de su Compose.
+    #[arg(long, value_name = "VOLUMEN")]
+    from_volume: String,
+    /// Compose destino: `nombre`, `entorno/nombre` o `proyecto/entorno/nombre`.
+    #[arg(long, value_name = "SERVICIO")]
+    to: String,
+    /// Volumen del destino, como se llama en el `volumes:` de primer nivel de su Compose.
+    #[arg(long, value_name = "VOLUMEN")]
+    to_volume: String,
+    /// IP del server origen que el server destino alcanza (p. ej. su IP de Tailscale). El puerto
+    /// se publica solo en esa IP.
+    #[arg(long, value_name = "IP")]
+    source_address: String,
+    /// Puerto TCP de la transferencia en --source-address.
+    #[arg(long, default_value_t = crate::dokploy::volume_copy::DEFAULT_PORT)]
+    port: u16,
+    /// Copia aunque el Compose origen esté corriendo (la copia puede quedar inconsistente).
+    #[arg(long)]
+    allow_running: bool,
+    /// Minutos máximos que espera el apply a que termine la copia.
+    #[arg(long, default_value_t = crate::dokploy::volume_copy::DEFAULT_TIMEOUT_MINUTES)]
+    timeout_minutes: u32,
 }
 #[derive(Args)]
 pub struct SetupServerArgs {
@@ -1239,16 +1275,26 @@ pub(crate) async fn compose_container(
         "stack" => "stack",
         _ => "docker-compose",
     };
+    let server_id = Some(text("serverId", "")).filter(|s| !s.is_empty());
+    let containers = app_containers(client, app_name, app_type, server_id).await?;
+    Ok(logs::pick_container(&containers, wanted, &service.label())?.clone())
+}
+
+/// The containers of a Compose by its app name, on its server (`None`: the panel host).
+pub(crate) async fn app_containers(
+    client: &DokployClient,
+    app_name: &str,
+    app_type: &str,
+    server_id: Option<&str>,
+) -> Result<Vec<logs::Container>> {
     let mut query = vec![("appName", app_name), ("appType", app_type)];
-    let server_id = text("serverId", "");
-    if !server_id.is_empty() {
+    if let Some(server_id) = server_id {
         query.push(("serverId", server_id));
     }
     let response = client
         .get_procedure("docker.getContainersByAppNameMatch", &query)
         .await?;
-    let containers = logs::containers(&response, app_name);
-    Ok(logs::pick_container(&containers, wanted, &service.label())?.clone())
+    Ok(logs::containers(&response, app_name))
 }
 
 /// A `readLogs` answer as redacted lines, filtered by `search` afterwards so
@@ -1445,6 +1491,7 @@ pub(crate) async fn api(config: &Config, target: &Target, filter: Option<&str>) 
         {"plan": "backup-create", "procedures": "backup.create"},
         {"plan": "raw-post", "procedures": config.security.raw_post_allowlist},
         {"plan": "setup-server", "procedures": "server.getDefaultCommand + script por SSH (sudo) + server.validate"},
+        {"plan": "volume-copy", "procedures": "compose.create + compose.update + compose.deploy + compose.readLogs + compose.stop (dos Composes temporales)"},
     ]);
     // Reads with their own command: the raw answer would carry secrets.
     let logs = json!([
@@ -1469,6 +1516,8 @@ pub(crate) async fn api(config: &Config, target: &Target, filter: Option<&str>) 
 pub(crate) async fn create_plan(config: &Config, state: &Path, command: PlanCommand) -> Result<()> {
     use crate::dokploy::extra::{self, Intent, keel_guard};
     let selected_by = plan_target(&command).selection(config)?.selected_by;
+    // Chosen up front: volume-copy names its temporary Composes after it.
+    let plan_id = uuid::Uuid::new_v4();
     let mut keel_note: Option<String> = None;
     let (instance, action) = match command {
         PlanCommand::ComposeUpdate(args) => {
@@ -2018,6 +2067,26 @@ pub(crate) async fn create_plan(config: &Config, state: &Path, command: PlanComm
             .await?;
             (instance, action)
         }
+        PlanCommand::VolumeCopy(args) => {
+            let instance = args.target.resolve(config)?;
+            let client = DokployClient::new(instance)?;
+            let action = crate::dokploy::volume_copy::plan_action(
+                &client,
+                crate::dokploy::volume_copy::PlanArgs {
+                    plan_id,
+                    from: &args.from,
+                    from_volume: &args.from_volume,
+                    to: &args.to,
+                    to_volume: &args.to_volume,
+                    source_address: &args.source_address,
+                    port: args.port,
+                    allow_running: args.allow_running,
+                    timeout_minutes: args.timeout_minutes,
+                },
+            )
+            .await?;
+            (instance, action)
+        }
         PlanCommand::RawPost(args) => {
             let instance = args.target.resolve(config)?;
             validate_procedure(&args.procedure)?;
@@ -2052,7 +2121,8 @@ pub(crate) async fn create_plan(config: &Config, state: &Path, command: PlanComm
             )
         }
     };
-    let plan = Plan::new(
+    let plan = Plan::with_id(
+        plan_id,
         instance.organization.clone(),
         instance.name.clone(),
         action,
@@ -2171,6 +2241,7 @@ pub(crate) fn plan_target(command: &PlanCommand) -> &Target {
         PlanCommand::ComposeSettings(a) => &a.target,
         PlanCommand::RawPost(a) => &a.target,
         PlanCommand::SetupServer(a) => &a.target,
+        PlanCommand::VolumeCopy(a) => &a.target,
     }
 }
 
@@ -2351,6 +2422,11 @@ pub(crate) async fn apply(config: &Config, state: &Path, args: ApplyArgs) -> Res
         PlannedAction::SetupServer { .. } => {
             Some(crate::dokploy::setup_server::prepare(&client, &reviewed).await?)
         }
+        // volume-copy checks the source is still stopped.
+        PlannedAction::VolumeCopy { .. } => {
+            crate::dokploy::volume_copy::prepare(&client, &reviewed).await?;
+            None
+        }
         _ => None,
     };
     let plan = plan::claim(state, &args.plan)?;
@@ -2363,6 +2439,9 @@ pub(crate) async fn apply(config: &Config, state: &Path, args: ApplyArgs) -> Res
     let result = match prepared {
         Some(prepared) => {
             crate::dokploy::setup_server::execute(&client, state, &plan, prepared).await
+        }
+        None if matches!(plan.action, PlannedAction::VolumeCopy { .. }) => {
+            crate::dokploy::volume_copy::execute(&client, &plan).await
         }
         None => execute(&client, state, &plan).await,
     };
@@ -2484,6 +2563,9 @@ pub(crate) async fn execute(client: &DokployClient, state: &Path, plan: &Plan) -
             bail!(
                 "setup-server corre por SSH: se aplica con `keel apply`, no con una llamada a la API"
             )
+        }
+        PlannedAction::VolumeCopy { .. } => {
+            bail!("volume-copy se orquesta con `keel apply`, no con una sola llamada a la API")
         }
         _ => {}
     }

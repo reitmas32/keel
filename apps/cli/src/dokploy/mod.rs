@@ -15,6 +15,7 @@ pub mod paths;
 pub mod plan;
 pub mod redact;
 pub mod setup_server;
+pub mod volume_copy;
 
 use anyhow::Result;
 use serde::Serialize;

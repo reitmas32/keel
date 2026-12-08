@@ -114,6 +114,7 @@ keel context --json      # keel org and app (this repo); Dokploy instance and wh
 | Env variables, Compose, mounts, databases, backups, start/stop | `keel plan …` → `keel apply` |
 | Redeploy a service that is **not** a keel scope | `keel plan redeploy` → `keel apply` |
 | Run Dokploy's «Setup Server» on a remote server already registered in Dokploy | `keel plan setup-server --server <name or id> --ssh-key <path>` → the person runs `keel apply` in their own terminal (it asks for the sudo password and, for a new host key, a confirmation) |
+| Copy a Docker volume of one Compose into another Compose's volume, also across servers (no SSH) | stop the source (`keel plan stop` → apply), then `keel plan volume-copy --from <svc> --from-volume <vol> --to <svc> --to-volume <vol> --source-address <source server IP the destination reaches, e.g. Tailscale>` → `keel apply` |
 | Redeploy a keel scope at the version it already runs | `keel deploy -s <scope> -v <current version>` |
 
 `keel deploys` lists deploys that went through keel; `keel get deployments`

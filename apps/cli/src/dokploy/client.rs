@@ -356,6 +356,8 @@ pub enum WriteEndpoint {
     Raw(String),
     /// Dokploy's «Setup Server» run by keel over SSH; never a POST.
     SetupServer,
+    /// volume-copy: temporary Composes created, deployed and stopped by keel.
+    VolumeCopy,
 }
 
 impl WriteEndpoint {
@@ -371,6 +373,7 @@ impl WriteEndpoint {
             Self::Action(kind, action) => format!("{}.{}", kind.router(), action.name()),
             Self::Raw(procedure) => procedure.clone(),
             Self::SetupServer => "server.setup (ssh)".into(),
+            Self::VolumeCopy => "volume.copy (composes temporales)".into(),
         }
     }
 }
